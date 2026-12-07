@@ -9,7 +9,7 @@
     "typecheck": "wrangler types && tsc"
   },
   "dependencies": {
-    "@modelcontextprotocol/server": "2.3.1",
+    "@modelcontextprotocol/server": "2.4.0",
     "agents": "0.35.0",
     "zod": "4.2.1"
   },
