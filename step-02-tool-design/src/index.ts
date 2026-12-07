@@ -5,7 +5,7 @@ import { z } from "zod";
 
 const noteIdSchema = z
   .string()
-  .uuid()
+  .uuid("id must be a note UUID returned by create_note or list_notes.")
   .describe("The UUID returned when the note was created or listed");
 
 const noteSchema = z.object({
@@ -30,6 +30,12 @@ function errorResult(message: string) {
   return { isError: true, content: [{ type: "text" as const, text: message }] };
 }
 
+function missingNoteResult(id: string) {
+  return errorResult(
+    `No saved note with ID ${id} was found. Call list_notes to see available IDs; if the note was just created, retry shortly because KV updates may take time to appear everywhere.`,
+  );
+}
+
 function createServer(): McpServer {
   const server = new McpServer({
     name: "stockroom-step-02",
@@ -46,15 +52,15 @@ function createServer(): McpServer {
         .object({
           limit: z
             .number()
-            .int()
-            .min(1)
-            .max(100)
+            .int("limit must be a whole number.")
+            .min(1, "limit must be at least 1.")
+            .max(100, "limit cannot exceed 100.")
             .default(20)
             .describe("Maximum summaries to return; defaults to 20 and cannot exceed 100"),
           cursor: z
             .string()
-            .min(1)
-            .max(2_000)
+            .min(1, "cursor cannot be empty.")
+            .max(2_000, "cursor is too long; call list_notes without a cursor to start over.")
             .optional()
             .describe("Cursor from the previous list_notes result; omit to start at the first page"),
         })
@@ -103,7 +109,7 @@ function createServer(): McpServer {
     async ({ id }) => {
       const stored = await env.NOTES.get(noteKey(id));
       if (stored === null) {
-        return errorResult(`No saved note has ID ${id}. Use list_notes to find an available note.`);
+        return missingNoteResult(id);
       }
 
       let parsed: unknown;
@@ -138,11 +144,16 @@ function createServer(): McpServer {
         "Save a new note with a title and contents. Use when the user asks to remember, save, or write down information as a note; returns the new note UUID for later retrieval or deletion.",
       inputSchema: z
         .object({
-          title: z.string().trim().min(1).max(120).describe("Short note title, 1 to 120 characters"),
+          title: z
+            .string()
+            .trim()
+            .min(1, "title must contain at least one non-space character.")
+            .max(120, "title cannot be longer than 120 characters.")
+            .describe("Short note title, 1 to 120 characters"),
           content: z
             .string()
-            .max(10_000)
-            .refine((value) => value.trim().length > 0, "Content cannot be blank")
+            .max(10_000, "content cannot be longer than 10,000 characters.")
+            .refine((value) => value.trim().length > 0, "content must contain at least one non-space character.")
             .describe("Note contents, 1 to 10,000 characters"),
         })
         .strict(),
@@ -184,7 +195,7 @@ function createServer(): McpServer {
       const key = noteKey(id);
       const existing = await env.NOTES.get(key);
       if (existing === null) {
-        return errorResult(`No saved note has ID ${id}. Use list_notes to find an available note.`);
+        return missingNoteResult(id);
       }
 
       await env.NOTES.delete(key);
