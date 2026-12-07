@@ -11,26 +11,50 @@ function createServer(): McpServer {
   server.registerTool(
     "greet",
     {
-      description: "Return a friendly greeting for the supplied name.",
+      description:
+        "Greet a person by name. Use this when the user asks for a greeting or introduction.",
       inputSchema: z.object({
-        name: z.string().min(1).describe("The person to greet"),
+        name: z.string().trim().min(1).describe("The name of the person to greet"),
+      }),
+      outputSchema: z.object({
+        greeting: z.string().describe("The friendly greeting"),
       }),
     },
-    async ({ name }) => ({
-      content: [{ type: "text", text: `Hello, ${name}! Welcome to Stockroom.` }],
-    }),
+    async ({ name }) => {
+      const greeting = `Hello, ${name}! Welcome to Stockroom.`;
+
+      return {
+        content: [{ type: "text", text: greeting }],
+        structuredContent: { greeting },
+      };
+    },
   );
 
   server.registerTool(
     "get_time",
     {
       description:
-        "Return the current time in an optional IANA timezone. Defaults to UTC.",
+        "Return the current date and time. Optionally provide an IANA timezone; defaults to UTC.",
       inputSchema: z.object({
         timezone: z
           .string()
+          .refine(
+            (timezone) => {
+              try {
+                new Intl.DateTimeFormat("en", { timeZone: timezone });
+                return true;
+              } catch {
+                return false;
+              }
+            },
+            { message: "Must be a valid IANA timezone" },
+          )
           .optional()
-          .describe("An IANA timezone such as America/New_York; defaults to UTC"),
+          .describe("IANA timezone, such as America/New_York; defaults to UTC"),
+      }),
+      outputSchema: z.object({
+        time: z.string().describe("The formatted current date and time"),
+        timezone: z.string().describe("The timezone used to format the time"),
       }),
       annotations: { readOnlyHint: true },
     },
@@ -46,6 +70,7 @@ function createServer(): McpServer {
 
         return {
           content: [{ type: "text", text: time }],
+          structuredContent: { time, timezone: selectedTimezone },
         };
       } catch {
         return {
