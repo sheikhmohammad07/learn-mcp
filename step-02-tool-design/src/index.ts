@@ -119,7 +119,12 @@ function createServer(): McpServer {
       }
 
       return {
-        content: [{ type: "text", text: `${result.data.title}\n\n${result.data.content}` }],
+        content: [
+          {
+            type: "text",
+            text: `Retrieved note “${result.data.title}” (${result.data.id}). Full contents are in the structured result.`,
+          },
+        ],
         structuredContent: { note: result.data },
       };
     },
