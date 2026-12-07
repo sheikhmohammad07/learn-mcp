@@ -19,6 +19,7 @@ function createServer(): McpServer {
       outputSchema: z.object({
         greeting: z.string().describe("The friendly greeting"),
       }),
+      annotations: { readOnlyHint: true },
     },
     async ({ name }) => {
       const greeting = `Hello, ${name}! Welcome to Stockroom.`;
@@ -60,29 +61,16 @@ function createServer(): McpServer {
     },
     async ({ timezone }) => {
       const selectedTimezone = timezone ?? "UTC";
+      const time = new Intl.DateTimeFormat("en", {
+        dateStyle: "full",
+        timeStyle: "long",
+        timeZone: selectedTimezone,
+      }).format(new Date());
 
-      try {
-        const time = new Intl.DateTimeFormat("en", {
-          dateStyle: "full",
-          timeStyle: "long",
-          timeZone: selectedTimezone,
-        }).format(new Date());
-
-        return {
-          content: [{ type: "text", text: time }],
-          structuredContent: { time, timezone: selectedTimezone },
-        };
-      } catch {
-        return {
-          isError: true,
-          content: [
-            {
-              type: "text",
-              text: `Invalid IANA timezone: ${selectedTimezone}`,
-            },
-          ],
-        };
-      }
+      return {
+        content: [{ type: "text", text: time }],
+        structuredContent: { time, timezone: selectedTimezone },
+      };
     },
   );
 
