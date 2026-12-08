@@ -9,6 +9,7 @@ import { z } from "zod";
 import { requireMcpAuth } from "@better-auth/mcp";
 import { auth, findMembership, issuer, resource } from "./auth";
 import { consentPage, selectCompanyPage, signInPage } from "./auth-pages";
+import { listCompanyMembers, lookupNote, noteKey, notePrefix, noteSchema, type Note, type TenantContext } from "./tenant-security";
 
 const noteIdSchema = z
   .string()
@@ -23,15 +24,6 @@ const tagInputSchema = z
   .transform((tag) => tag.toLowerCase())
   .describe("Note tag used to group and filter notes; normalized to lowercase");
 
-const noteSchema = z.object({
-  id: z.string().uuid(),
-  title: z.string().min(1).max(120),
-  content: z.string().min(1).max(10_000),
-  tag: z.string().min(1).max(40).optional(),
-  createdAt: z.string().datetime(),
-  updatedAt: z.string().datetime(),
-});
-
 const noteSummarySchema = z.object({
   id: z.string().uuid(),
   title: z.string().min(1).max(120),
@@ -39,16 +31,7 @@ const noteSummarySchema = z.object({
   updatedAt: z.string().datetime(),
 });
 
-type Note = z.infer<typeof noteSchema>;
 type NoteMetadata = { title?: string; tag?: string; updatedAt?: string };
-type TenantContext = { userId: string; orgId: string; role: string };
-type NoteLookup =
-  | { kind: "missing" }
-  | { kind: "invalid" }
-  | { kind: "found"; note: Note };
-
-const noteKey = (tenant: TenantContext, id: string): string =>
-  "org:" + tenant.orgId + ":user:" + tenant.userId + ":note:" + id;
 
 function currentTenant(): TenantContext {
   const props = getMcpAuthContext()?.props;
@@ -70,23 +53,6 @@ function missingNoteResult(id: string) {
   );
 }
 
-async function lookupNote(tenant: TenantContext, id: string): Promise<NoteLookup> {
-  const stored = await env.NOTES.get(noteKey(tenant, id));
-  if (stored === null) {
-    return { kind: "missing" };
-  }
-
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(stored);
-  } catch {
-    return { kind: "invalid" };
-  }
-
-  const result = noteSchema.safeParse(parsed);
-  return result.success ? { kind: "found", note: result.data } : { kind: "invalid" };
-}
-
 function noteText(note: Note): string {
   const tagLine = note.tag ? "\nTag: " + note.tag : "";
   return "Title: " + note.title + tagLine + "\n\n" + note.content;
@@ -98,7 +64,7 @@ async function listAllNoteKeys(tenant: TenantContext): Promise<Array<{ name: str
 
   do {
     const page = await env.NOTES.list<NoteMetadata>({
-      prefix: "org:" + tenant.orgId + ":user:" + tenant.userId + ":note:",
+      prefix: notePrefix(tenant),
       limit: 1_000,
       cursor,
     });
@@ -153,7 +119,7 @@ function createServer(handler: StatelessMcpHandler): McpServer {
         throw new ResourceNotFoundError(uri.href);
       }
 
-      const result = await lookupNote(currentTenant(), parsedId.data);
+      const result = await lookupNote(env.NOTES, currentTenant(), parsedId.data);
       if (result.kind !== "found") {
         throw new ResourceNotFoundError(uri.href);
       }
@@ -202,7 +168,7 @@ function createServer(handler: StatelessMcpHandler): McpServer {
     },
     async ({ limit, cursor, tag }) => {
       const tenant = currentTenant();
-      const prefix = "org:" + tenant.orgId + ":user:" + tenant.userId + ":note:";
+      const prefix = notePrefix(tenant);
       const page = await env.NOTES.list<NoteMetadata>({
         prefix,
         limit,
@@ -246,7 +212,7 @@ function createServer(handler: StatelessMcpHandler): McpServer {
       annotations: { title: "Get note", readOnlyHint: true, destructiveHint: false },
     },
     async ({ id }) => {
-      const result = await lookupNote(currentTenant(), id);
+      const result = await lookupNote(env.NOTES, currentTenant(), id);
       if (result.kind === "missing") {
         return missingNoteResult(id);
       }
@@ -359,15 +325,11 @@ function createServer(handler: StatelessMcpHandler): McpServer {
       if (tenant.role !== "admin") {
         return errorResult("Forbidden: only a company admin may list company members.");
       }
-      const result = await env.AUTH_DB.prepare(
-        'SELECT u.id AS userId, u.name AS name, u.email AS email, m.role AS role FROM member AS m JOIN "user" AS u ON u.id = m.userId WHERE m.organizationId = ?1 ORDER BY u.name LIMIT ?2',
-      )
-        .bind(tenant.orgId, limit)
-        .all<{ userId: string; name: string; email: string; role: string }>();
-      const members = result.results ?? [];
+      const result = await listCompanyMembers(env.AUTH_DB, tenant, limit);
+      if (result.isError) return result;
       return {
-        content: [{ type: "text", text: `Found ${members.length} company members.` }],
-        structuredContent: { members },
+        content: [{ type: "text", text: `Found ${result.members.length} company members.` }],
+        structuredContent: { members: result.members },
       };
     },
   );
