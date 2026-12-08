@@ -7,6 +7,12 @@
   "secrets": {
     "required": ["BETTER_AUTH_SECRET", "BETTER_AUTH_URL"]
   },
+  "vars": {
+    // HTTPS origins of company identity providers the server may fetch
+    // discovery documents from. Empty by default; override it in .dev.vars
+    // or with `wrangler secret put SSO_TRUSTED_IDP_ORIGINS`.
+    "SSO_TRUSTED_IDP_ORIGINS": ""
+  },
   "alias": {
     "zod/v4": "zod"
   },

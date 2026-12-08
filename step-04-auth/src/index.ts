@@ -8,7 +8,12 @@ import {
 import { z } from "zod";
 import { requireMcpAuth } from "@better-auth/mcp";
 import { auth, findMembership, issuer, resource } from "./auth";
-import { consentPage, selectCompanyPage, signInPage } from "./auth-pages";
+import { consentPage, selectCompanyPage, signInPage, ssoPage } from "./auth-pages";
+import {
+  companySSOSummaryResponse,
+  registerSSOProviderResponse,
+  type SSORegistrationDeps,
+} from "./sso-registration";
 import { listCompanyMembers, lookupNote, noteKey, notePrefix, noteSchema, type Note, type TenantContext } from "./tenant-security";
 
 const noteIdSchema = z
@@ -407,6 +412,22 @@ const protectedMcpHandler = requireMcpAuth(
   { issuer, resource, requiredScopes: ["mcp:tools"] },
 );
 
+// Everything the registration handlers need, built from this Worker's own
+// bindings and Better Auth. The company always comes from the session.
+const ssoRegistrationDeps: SSORegistrationDeps = {
+  database: env.AUTH_DB,
+  spEntityId: new URL("/api/auth/sso/saml2/sp", issuer).toString(),
+  getSession: async (headers) => {
+    const result = await auth.api.getSession({ headers });
+    if (!result || !result.session || !result.user) return null;
+    return {
+      user: { id: result.user.id },
+      session: { activeOrganizationId: result.session.activeOrganizationId ?? null },
+    };
+  },
+  registerProvider: (input) => auth.api.registerSSOProvider(input),
+};
+
 export default {
   fetch(request: Request, workerEnv: Env, ctx: ExecutionContext): Promise<Response> {
     const path = new URL(request.url).pathname;
@@ -416,6 +437,13 @@ export default {
     if (request.method === "GET" && path === "/sign-in") return Promise.resolve(signInPage());
     if (request.method === "GET" && path === "/consent") return Promise.resolve(consentPage());
     if (request.method === "GET" && path === "/select-company") return Promise.resolve(selectCompanyPage());
+    if (request.method === "GET" && path === "/sso") return Promise.resolve(ssoPage());
+    if (request.method === "GET" && path === "/sso/company") {
+      return companySSOSummaryResponse(ssoRegistrationDeps, request);
+    }
+    if (request.method === "POST" && path === "/sso/register") {
+      return registerSSOProviderResponse(ssoRegistrationDeps, request);
+    }
     return auth.handler(request);
   },
 } satisfies ExportedHandler<Env>;

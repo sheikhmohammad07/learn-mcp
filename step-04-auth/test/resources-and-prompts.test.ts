@@ -15,7 +15,7 @@ describe("OAuth-protected MCP entry point", () => {
     expect(response.headers.get("www-authenticate")).toContain("resource_metadata");
   });
 
-  it.each(["/sign-in", "/consent", "/select-company"])("serves the %s page without caching it", async (path) => {
+  it.each(["/sign-in", "/consent", "/select-company", "/sso"])("serves the %s page without caching it", async (path) => {
     const response = await exports.default.fetch(new Request("http://localhost" + path));
     expect(response.status).toBe(200);
     expect(response.headers.get("cache-control")).toBe("no-store");

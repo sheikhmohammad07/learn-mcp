@@ -12,6 +12,7 @@
   "dependencies": {
     "@better-auth/cimd": "1.7.30",
     "@better-auth/mcp": "1.7.30",
+    "@better-auth/sso": "1.7.30",
     "@modelcontextprotocol/server": "2.4.0",
     "agents": "0.35.0",
     "better-auth": "1.7.30",

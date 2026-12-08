@@ -1,5 +1,6 @@
 import { cimd } from "@better-auth/cimd";
 import { mcp } from "@better-auth/mcp";
+import { sso } from "@better-auth/sso";
 import { betterAuth } from "better-auth";
 import { APIError } from "better-auth/api";
 import { jwt, organization } from "better-auth/plugins";
@@ -8,6 +9,7 @@ import { fetchClientMetadataResource } from "./cimd-fetch";
 export type AuthSettings = {
   BETTER_AUTH_SECRET: string;
   BETTER_AUTH_URL: string;
+  SSO_TRUSTED_IDP_ORIGINS?: string;
   AUTH_DB?: D1Database;
 };
 
@@ -17,6 +19,41 @@ export async function lookupMembership(database: D1Database, userId: string, org
   )
     .bind(userId, organizationId)
     .first<{ role: string }>();
+}
+
+// An allowlist of identity-provider origins, as a comma-separated setting.
+// Better Auth fetches a company's discovery document from the issuer URL an
+// admin typed, so only origins we have vetted may be fetched: the same rule
+// the Client ID Metadata Document fetcher follows.
+function parseTrustedIdpOrigins(value: string | undefined): string[] {
+  if (!value) return [];
+  return value.split(",").map((entry) => entry.trim()).filter(Boolean).map((entry) => {
+    const url = new URL(entry);
+    const isPlainHttpsOrigin =
+      url.protocol === "https:" &&
+      url.username === "" &&
+      url.password === "" &&
+      url.pathname === "/" &&
+      url.search === "" &&
+      url.hash === "";
+    if (!isPlainHttpsOrigin) {
+      throw new Error(
+        "SSO_TRUSTED_IDP_ORIGINS must be a comma-separated list of HTTPS origins, for example https://acme.okta.com.",
+      );
+    }
+    return url.origin;
+  });
+}
+
+// A company admin may register the company's identity provider. Anyone else
+// may not, whatever endpoint they call.
+export async function isCompanyAdmin(database: D1Database, userId: string) {
+  const row = await database.prepare(
+    "SELECT role FROM member WHERE userId = ?1 AND role IN ('admin', 'owner') LIMIT 1",
+  )
+    .bind(userId)
+    .first<{ role: string }>();
+  return row !== null;
 }
 
 export function createAuth(settings: AuthSettings) {
@@ -45,8 +82,10 @@ export function createAuth(settings: AuthSettings) {
     if (!database) throw new Error("D1 is required when Better Auth handles a request.");
     return database;
   };
+
   const findMembership = (userId: string, organizationId: string) =>
     lookupMembership(getDatabase(), userId, organizationId);
+
   let createPersonalOrganization: (user: { id: string; name: string }) => Promise<void> = async () => {};
 
   const auth = betterAuth({
@@ -55,7 +94,7 @@ export function createAuth(settings: AuthSettings) {
   basePath: "/api/auth",
   secret: settings.BETTER_AUTH_SECRET,
   ...(database ? { database } : {}),
-  trustedOrigins: [origin],
+  trustedOrigins: [origin, ...parseTrustedIdpOrigins(settings.SSO_TRUSTED_IDP_ORIGINS)],
   emailAndPassword: {
     enabled: true,
     requireEmailVerification: false,
@@ -86,6 +125,21 @@ export function createAuth(settings: AuthSettings) {
   plugins: [
     organization({ creatorRole: "admin" }),
     jwt({ disableSettingJwtHeader: true }),
+    sso({
+      // Only a company admin may register an identity provider, whatever
+      // endpoint they call. Better Auth checks the same role again against
+      // the company the provider is linked to.
+      providersLimit: async (user) =>
+        database && (await isCompanyAdmin(database, user.id)) ? 10 : 0,
+      // Staff who arrive through their company's identity provider join that
+      // company as members. Our own role checks still run on every request.
+      organizationProvisioning: { defaultRole: "member" },
+      // Left off on purpose: Better Auth then refuses to link an SSO identity
+      // to an existing account by email, because a provider can assert any
+      // address. A company proves it owns a domain with a DNS TXT record to
+      // turn this on and link its staff to their existing accounts.
+      domainVerification: { enabled: false },
+    }),
     mcp({
       loginPage: "/sign-in",
       consentPage: "/consent",
