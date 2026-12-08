@@ -3,6 +3,10 @@
   "name": "learn-mcp-step-04",
   "main": "src/index.ts",
   "compatibility_date": "2026-12-08",
+  "compatibility_flags": ["fetch_redirect_error"],
+  "secrets": {
+    "required": ["BETTER_AUTH_SECRET", "BETTER_AUTH_URL"]
+  },
   "alias": {
     "zod/v4": "zod"
   },

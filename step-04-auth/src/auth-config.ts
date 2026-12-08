@@ -3,28 +3,13 @@ import { mcp } from "@better-auth/mcp";
 import { betterAuth } from "better-auth";
 import { APIError } from "better-auth/api";
 import { jwt, organization } from "better-auth/plugins";
+import { fetchClientMetadataResource } from "./cimd-fetch";
 
 export type AuthSettings = {
   BETTER_AUTH_SECRET: string;
   BETTER_AUTH_URL: string;
   AUTH_DB?: D1Database;
 };
-
-const trustedCimdHosts = new Set(["claude.ai", "chatgpt.com"]);
-
-async function fetchClientMetadataResource(
-  input: RequestInfo | URL,
-  init?: RequestInit,
-): Promise<Response> {
-  const url = new URL(input instanceof Request ? input.url : input.toString());
-  if (url.protocol !== "https:" || !trustedCimdHosts.has(url.hostname)) {
-    return new Response("Client metadata host is not approved.", { status: 403 });
-  }
-
-  // Limit CIMD retrieval to the two supported first-party clients. Redirects
-  // stay disabled so those trusted origins cannot redirect metadata fetches.
-  return fetch(url, { ...init, redirect: "error" });
-}
 
 export async function lookupMembership(database: D1Database, userId: string, organizationId: string) {
   return database.prepare(
@@ -35,7 +20,22 @@ export async function lookupMembership(database: D1Database, userId: string, org
 }
 
 export function createAuth(settings: AuthSettings) {
-  const origin = new URL(settings.BETTER_AUTH_URL).origin;
+  if (typeof settings.BETTER_AUTH_SECRET !== "string" || settings.BETTER_AUTH_SECRET.length < 32) {
+    throw new Error("BETTER_AUTH_SECRET must contain at least 32 characters.");
+  }
+  const authUrl = new URL(settings.BETTER_AUTH_URL);
+  const isLoopback = ["localhost", "127.0.0.1", "[::1]"].includes(authUrl.hostname);
+  if (
+    (authUrl.protocol !== "https:" && !(authUrl.protocol === "http:" && isLoopback)) ||
+    authUrl.username !== "" ||
+    authUrl.password !== "" ||
+    authUrl.pathname !== "/" ||
+    authUrl.search !== "" ||
+    authUrl.hash !== ""
+  ) {
+    throw new Error("BETTER_AUTH_URL must be an HTTPS origin (HTTP is allowed only for loopback development).");
+  }
+  const origin = authUrl.origin;
   // Better Auth publishes the origin as the OAuth issuer; its endpoints live
   // below basePath, but JWT `iss` and discovery metadata use the origin.
   const issuer = origin;
