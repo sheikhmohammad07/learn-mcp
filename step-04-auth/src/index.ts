@@ -1,11 +1,14 @@
 import { env } from "cloudflare:workers";
+import { createMcpHandler, getMcpAuthContext, type StatelessMcpHandler } from "agents/mcp/server";
 import {
   McpServer,
   ResourceNotFoundError,
   ResourceTemplate,
 } from "@modelcontextprotocol/server";
-import { createMcpHandler } from "agents/mcp/server";
 import { z } from "zod";
+import { requireMcpAuth } from "@better-auth/mcp";
+import { auth, findMembership, issuer, resource } from "./auth";
+import { consentPage, selectCompanyPage, signInPage } from "./auth-pages";
 
 const noteIdSchema = z
   .string()
@@ -38,12 +41,22 @@ const noteSummarySchema = z.object({
 
 type Note = z.infer<typeof noteSchema>;
 type NoteMetadata = { title?: string; tag?: string; updatedAt?: string };
+type TenantContext = { userId: string; orgId: string; role: string };
 type NoteLookup =
   | { kind: "missing" }
   | { kind: "invalid" }
   | { kind: "found"; note: Note };
 
-const noteKey = (id: string): string => "note:" + id;
+const noteKey = (tenant: TenantContext, id: string): string =>
+  "org:" + tenant.orgId + ":user:" + tenant.userId + ":note:" + id;
+
+function currentTenant(): TenantContext {
+  const props = getMcpAuthContext()?.props;
+  if (!props || typeof props.userId !== "string" || typeof props.orgId !== "string" || typeof props.role !== "string") {
+    throw new Error("Authenticated company context is missing.");
+  }
+  return { userId: props.userId, orgId: props.orgId, role: props.role };
+}
 
 function errorResult(message: string) {
   return { isError: true, content: [{ type: "text" as const, text: message }] };
@@ -57,8 +70,8 @@ function missingNoteResult(id: string) {
   );
 }
 
-async function lookupNote(id: string): Promise<NoteLookup> {
-  const stored = await env.NOTES.get(noteKey(id));
+async function lookupNote(tenant: TenantContext, id: string): Promise<NoteLookup> {
+  const stored = await env.NOTES.get(noteKey(tenant, id));
   if (stored === null) {
     return { kind: "missing" };
   }
@@ -79,13 +92,13 @@ function noteText(note: Note): string {
   return "Title: " + note.title + tagLine + "\n\n" + note.content;
 }
 
-async function listAllNoteKeys(): Promise<Array<{ name: string; metadata?: NoteMetadata }>> {
+async function listAllNoteKeys(tenant: TenantContext): Promise<Array<{ name: string; metadata?: NoteMetadata }>> {
   const keys: Array<{ name: string; metadata?: NoteMetadata }> = [];
   let cursor: string | undefined;
 
   do {
     const page = await env.NOTES.list<NoteMetadata>({
-      prefix: "note:",
+      prefix: "org:" + tenant.orgId + ":user:" + tenant.userId + ":note:",
       limit: 1_000,
       cursor,
     });
@@ -98,11 +111,11 @@ async function listAllNoteKeys(): Promise<Array<{ name: string; metadata?: NoteM
 
 const noteResourceTemplate = new ResourceTemplate("note://{id}", {
   list: async () => ({
-    resources: (await listAllNoteKeys()).map((key) => {
+    resources: (await listAllNoteKeys(currentTenant())).map((key) => {
       const title = key.metadata?.title ?? "Untitled note";
       const tag = key.metadata?.tag;
       return {
-        uri: "note://" + key.name.slice("note:".length),
+        uri: "note://" + key.name.slice(key.name.lastIndexOf(":") + 1),
         name: "Note: " + title,
         title,
         description: tag ? "Account note tagged " + tag : "Stockroom account note",
@@ -112,7 +125,7 @@ const noteResourceTemplate = new ResourceTemplate("note://{id}", {
   }),
 });
 
-function createServer(): McpServer {
+function createServer(handler: StatelessMcpHandler): McpServer {
   const server = new McpServer(
     {
       name: "stockroom-step-04",
@@ -140,7 +153,7 @@ function createServer(): McpServer {
         throw new ResourceNotFoundError(uri.href);
       }
 
-      const result = await lookupNote(parsedId.data);
+      const result = await lookupNote(currentTenant(), parsedId.data);
       if (result.kind !== "found") {
         throw new ResourceNotFoundError(uri.href);
       }
@@ -188,15 +201,17 @@ function createServer(): McpServer {
       annotations: { title: "List notes", readOnlyHint: true, destructiveHint: false },
     },
     async ({ limit, cursor, tag }) => {
+      const tenant = currentTenant();
+      const prefix = "org:" + tenant.orgId + ":user:" + tenant.userId + ":note:";
       const page = await env.NOTES.list<NoteMetadata>({
-        prefix: "note:",
+        prefix,
         limit,
         cursor,
       });
       const notes = page.keys
         .filter((key) => tag === undefined || key.metadata?.tag === tag)
         .map((key) => ({
-          id: key.name.slice("note:".length),
+          id: key.name.slice(prefix.length),
           title: key.metadata?.title ?? "Untitled note",
           ...(key.metadata?.tag ? { tag: key.metadata.tag } : {}),
           updatedAt: key.metadata?.updatedAt ?? "1970-01-01T00:00:00.000Z",
@@ -231,7 +246,7 @@ function createServer(): McpServer {
       annotations: { title: "Get note", readOnlyHint: true, destructiveHint: false },
     },
     async ({ id }) => {
-      const result = await lookupNote(id);
+      const result = await lookupNote(currentTenant(), id);
       if (result.kind === "missing") {
         return missingNoteResult(id);
       }
@@ -277,6 +292,7 @@ function createServer(): McpServer {
       annotations: { title: "Create note", readOnlyHint: false, destructiveHint: false },
     },
     async ({ title, content, tag }) => {
+      const tenant = currentTenant();
       const now = new Date().toISOString();
       const note: Note = {
         id: crypto.randomUUID(),
@@ -287,7 +303,7 @@ function createServer(): McpServer {
         updatedAt: now,
       };
 
-      await env.NOTES.put(noteKey(note.id), JSON.stringify(note), {
+      await env.NOTES.put(noteKey(tenant, note.id), JSON.stringify(note), {
         metadata: {
           title: note.title,
           updatedAt: note.updatedAt,
@@ -314,7 +330,7 @@ function createServer(): McpServer {
       annotations: { title: "Delete note", readOnlyHint: false, destructiveHint: true },
     },
     async ({ id }) => {
-      const key = noteKey(id);
+      const key = noteKey(currentTenant(), id);
       const existing = await env.NOTES.get(key);
       if (existing === null) {
         return missingNoteResult(id);
@@ -325,6 +341,33 @@ function createServer(): McpServer {
       return {
         content: [{ type: "text", text: `Deleted note ${id}.` }],
         structuredContent: { deletedId: id },
+      };
+    },
+  );
+
+  server.registerTool(
+    "list_company_members",
+    {
+      title: "List company members",
+      description: "List members of the signed-in company. Available only to company admins.",
+      inputSchema: z.object({ limit: z.number().int().min(1).max(100).default(50) }).strict(),
+      outputSchema: z.object({ members: z.array(z.object({ userId: z.string(), name: z.string(), email: z.string(), role: z.string() })) }),
+      annotations: { title: "List company members", readOnlyHint: true, destructiveHint: false },
+    },
+    async ({ limit }) => {
+      const tenant = currentTenant();
+      if (tenant.role !== "admin") {
+        return errorResult("Forbidden: only a company admin may list company members.");
+      }
+      const result = await env.AUTH_DB.prepare(
+        'SELECT u.id AS userId, u.name AS name, u.email AS email, m.role AS role FROM member AS m JOIN "user" AS u ON u.id = m.userId WHERE m.organizationId = ?1 ORDER BY u.name LIMIT ?2',
+      )
+        .bind(tenant.orgId, limit)
+        .all<{ userId: string; name: string; email: string; role: string }>();
+      const members = result.results ?? [];
+      return {
+        content: [{ type: "text", text: `Found ${members.length} company members.` }],
+        structuredContent: { members },
       };
     },
   );
@@ -360,14 +403,57 @@ function createServer(): McpServer {
   return server;
 }
 
-const handler = createMcpHandler(createServer, { route: "/mcp" });
+function makeMcpHandler(tenant?: TenantContext): StatelessMcpHandler {
+  let requestHandler: StatelessMcpHandler;
+  requestHandler = createMcpHandler(() => createServer(requestHandler), {
+    route: "/mcp",
+    legacy: "reject",
+    ...(tenant ? { authContext: { props: tenant } } : {}),
+  });
+  return requestHandler;
+}
+
+const protectedMcpHandler = requireMcpAuth(
+  auth,
+  async (request, claims) => {
+    const userId = claims.sub;
+    const orgId = claims.org_id;
+    if (typeof userId !== "string" || typeof orgId !== "string") {
+      return Response.json({ error: "The access token has no user or company identity." }, { status: 403 });
+    }
+
+    const membership = await findMembership(userId, orgId);
+    if (!membership) {
+      return Response.json({ error: "This user is no longer a member of the selected company." }, { status: 403 });
+    }
+
+    const token = (request.headers.get("authorization") ?? "").slice("Bearer ".length);
+    const scopes = typeof claims.scope === "string" ? claims.scope.split(" ").filter(Boolean) : [];
+    const tenant = { userId, orgId, role: membership.role };
+    const handler = makeMcpHandler(tenant);
+    return handler.fetch(request, {
+      authInfo: {
+        token,
+        clientId: typeof claims.client_id === "string" ? claims.client_id : "mcp-client",
+        scopes,
+        ...(typeof claims.exp === "number" ? { expiresAt: claims.exp } : {}),
+        resource: new URL(resource),
+        extra: { props: tenant },
+      },
+    });
+  },
+  { issuer, resource, requiredScopes: ["mcp:tools"] },
+);
 
 export default {
   fetch(request: Request, workerEnv: Env, ctx: ExecutionContext): Promise<Response> {
-    if (new URL(request.url).pathname !== "/mcp") {
-      return Promise.resolve(new Response("Not found", { status: 404 }));
+    const path = new URL(request.url).pathname;
+    if (path === "/mcp") {
+      return protectedMcpHandler(request);
     }
-
-    return handler(request, workerEnv, ctx);
+    if (request.method === "GET" && path === "/sign-in") return Promise.resolve(signInPage());
+    if (request.method === "GET" && path === "/consent") return Promise.resolve(consentPage());
+    if (request.method === "GET" && path === "/select-company") return Promise.resolve(selectCompanyPage());
+    return auth.handler(request);
   },
 } satisfies ExportedHandler<Env>;

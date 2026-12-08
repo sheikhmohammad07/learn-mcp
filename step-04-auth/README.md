@@ -134,8 +134,10 @@ Change the notes tools so each user only sees and changes their own notes, by pr
 **7. Deploy and sign in from each client.**
 
 ```text
-Set the needed secrets with Wrangler, deploy, and give me a checklist for connecting and signing in from claude.ai, Claude Desktop and ChatGPT.
+Before deploying, ask me to find my Cloudflare workers.dev subdomain, then set BETTER_AUTH_URL to https://learn-mcp-step-04.<my-subdomain>.workers.dev and generate a new BETTER_AUTH_SECRET of at least 32 random characters. Tell me the exact `wrangler secret put` commands so I can enter the values in my terminal without sharing them in chat. Then deploy only after I explicitly ask, and give me a checklist for connecting and signing in from claude.ai, Claude Desktop and ChatGPT.
 ```
+
+> **Manual setup:** the account owner supplies the workers.dev subdomain and enters both production values in Wrangler. For local development, copy `.dev.vars.example` to the ignored `.dev.vars` file and generate a different `BETTER_AUTH_SECRET`; never paste either secret into a Claude prompt or commit `.dev.vars`.
 
 > 💡 **Tip: test ChatGPT's sign-in on the deployed server.** ChatGPT identifies itself with a Client ID Metadata Document at `https://chatgpt.com/oauth/client.json`, which your auth server fetches. From `npm run dev` that fetch can get a bot-check page (HTTP 403) instead of the document, while the deployed Worker gets it fine. So you can try Claude locally, but test ChatGPT against your deployed `/mcp` URL.
 
