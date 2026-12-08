@@ -149,6 +149,8 @@ Review the auth setup for security issues: token validation, redirect URIs, secr
 
 **9. Optional: add single sign-on for a client company.** You'll need a test identity provider, such as a free Okta developer account or Microsoft Entra ID.
 
+> **Credential handling:** Better Auth stores the OIDC client secret with the SSO provider in the auth database so it can sign users in. Use test IdP credentials for this bootcamp, protect D1 access and backups as secret-bearing, and never put the secret in a prompt, `NOTES.md` or a commit.
+
 ```text
 Read Better Auth's SSO plugin docs and the "sign in with your company (SSO)" section of the book's field guide F3. Add the @better-auth/sso plugin so a company can register its own OIDC (or SAML) identity provider and its staff sign in with their company accounts when they connect the server from Claude or ChatGPT. Keep our own rules for what each signed-in user may do, and explain how SSO and the connector's OAuth sign-in fit together. Then read the Enterprise-Managed Authorization docs linked in this step and write in NOTES.md how it differs from SSO, and what our auth server would need to accept an ID-JAG: check it against the identity provider's published keys, issuer, audience and expiry, map its subject (and email, for existing accounts) to a user and company, then issue our own token. Check whether Better Auth supports it yet, and build it only if it does.
 ```

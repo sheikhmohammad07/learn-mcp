@@ -8,6 +8,7 @@ import {
 import { z } from "zod";
 import { requireMcpAuth } from "@better-auth/mcp";
 import { auth, findMembership, issuer, resource } from "./auth";
+import { handleMcpCors } from "./mcp-cors";
 import { consentPage, selectCompanyPage, signInPage, ssoPage } from "./auth-pages";
 import {
   companySSOSummaryResponse,
@@ -375,12 +376,14 @@ function makeMcpHandler(tenant?: TenantContext): StatelessMcpHandler {
   requestHandler = createMcpHandler(() => createServer(requestHandler), {
     route: "/mcp",
     legacy: "reject",
+    corsOptions: { exposeHeaders: "mcp-session-id, WWW-Authenticate" },
+    allowedOriginHostnames: ["claude.ai", "chatgpt.com", "localhost", "127.0.0.1", "[::1]", new URL(issuer).hostname],
     ...(tenant ? { authContext: { props: tenant } } : {}),
   });
   return requestHandler;
 }
 
-const protectedMcpHandler = requireMcpAuth(
+const authenticatedMcpHandler = requireMcpAuth(
   auth,
   async (request, claims) => {
     const userId = claims.sub;
@@ -411,6 +414,9 @@ const protectedMcpHandler = requireMcpAuth(
   },
   { issuer, resource, requiredScopes: ["mcp:tools"] },
 );
+
+const protectedMcpHandler = (request: Request): Promise<Response> =>
+  handleMcpCors(request, new URL(issuer).hostname, authenticatedMcpHandler);
 
 // Everything the registration handlers need, built from this Worker's own
 // bindings and Better Auth. The company always comes from the session.

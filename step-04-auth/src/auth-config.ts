@@ -144,6 +144,9 @@ export function createAuth(settings: AuthSettings) {
       loginPage: "/sign-in",
       consentPage: "/consent",
       resource,
+      // Public MCP clients use bearer refresh tokens. Do not allow a rotated
+      // token to be replayed during the plugin's default overlap window.
+      refreshTokenReuseInterval: 0,
       scopes: ["openid", "profile", "email", "offline_access", "mcp:tools"],
       allowDynamicClientRegistration: true,
       allowUnauthenticatedClientRegistration: true,

@@ -87,20 +87,22 @@ on what a user may do; the extension only changes how that user arrives.
 1. **Add the grant.** Expose the RFC 7523 `jwt-bearer` grant on the token endpoint, so a
    caller presents an ID-JAG instead of an authorization code, and the MCP client's
    registration records which identity providers are trusted for it.
-2. **Check the JWT itself, before trusting a single claim.** Fetch the provider's published
-   keys from its JWKS URI and verify the signature against a key whose `kid` matches, with
-   an allowlist of algorithms (never `none`). Then require `iss` to equal the provider's
-   registered issuer, `aud` to equal our authorization server (or the client ID issued to
-   the AI app), and `exp`/`nbf` to be inside a small clock-skew window. Add `jti`
-   replay protection so a captured grant cannot be redeemed twice, and cache the JWKS with
-   a short lifetime rather than refetching per request.
-3. **Map the subject to a person and a company.** Look up our `account` by the provider ID
-   plus the JWT's `sub` claim — that pair is the stable identity, not the email. If there is
-   no account, decide by policy: provision a new user, or refuse. If there *is* a user with
-   the same email but no linked account, link only under the same guard SSO uses (verified
-   domain, or an explicit `resolveUser` decision), because a provider can assert any
-   address. Then resolve the company from the grant's claims or our `member` table, and
-   re-check membership and role against D1 exactly as `/mcp` does today.
+2. **Check the JWT itself, before trusting a single claim.** Fetch the trusted provider's
+   published keys from its JWKS URI and verify the signature with an allowed algorithm
+   (never `none`), using the matching `kid`. Require `iss` to equal that provider's
+   registered issuer, `aud` to equal our authorization server's issuer identifier, and
+   `exp` (and `nbf`, when present) to be valid. Also require the `resource` claim to identify
+   this MCP server when the profile supplies it; never accept a grant for another server.
+   Apply a small clock-skew allowance, protect against replay where the grant supports a
+   unique identifier, and cache JWKS responses for a bounded time.
+3. **Map the subject to a person and a company.** The stable user identity is the issuer
+   plus the JWT's `sub` claim. Look up that linked account first. If it is not linked but
+   the ID-JAG includes an email matching a pre-existing account, link only after applying
+   an explicit safe account-linking policy (for example verified-domain ownership or an
+   explicit `resolveUser` decision); email is a migration aid, not the stable identity. If
+   there is no account, decide by policy whether to provision a user or refuse. Resolve the
+   company through trusted tenant claims or an existing `member` row, then re-check current
+   membership and role against D1 exactly as `/mcp` does today.
 4. **Issue our own token.** Only after all of that, mint an access token in our usual shape
    — `sub`, `org_id`, `role`, scopes, `iss`, `aud`, `exp` — so every downstream check, tool
    and tenant rule stays unchanged. The ID-JAG is an *input* to our authorization server; it
@@ -110,14 +112,12 @@ on what a user may do; the extension only changes how that user arrives.
 
 **No, so I did not build it.** The feature request
 [better-auth/better-auth#10338](https://github.com/better-auth/better-auth/issues/10338)
-("Native MCP Enterprise-Managed Authorization / ID-JAG support") is still **open** — created
-2026-07-08, last updated 2026-10-10 — with no implementation in `better-auth@1.7.30` or in
-`@better-auth/sso@1.7.30`. The only thing that exists is an unofficial community package,
-[`better-auth-id-jag`](https://github.com/mmcintosh/better-auth-id-jag), at 0.x, pinned to
-`>=1.7.16 <1.8.0` and implementing an IETF draft — not something to build a client's
-authorization server on. So the steps above are written up rather than coded, and the
-prompt's condition ("build it only if it does") is met by documenting it. When Better Auth
-ships it, this section is the checklist to build against.
+("Native MCP Enterprise-Managed Authorization / ID-JAG support") remains **open**. The
+current Better Auth docs list SSO and MCP OAuth support, but no native ID-JAG/JWT bearer
+grant or Enterprise-Managed Authorization flow; step 04 pins `better-auth` and its plugins
+to `1.7.30`. The request describes the missing token-exchange support. So the flow above is
+documented rather than implemented; when Better Auth ships native support, build against
+that implementation rather than treating SSO as ID-JAG support.
 
 ## Practice answers
 
