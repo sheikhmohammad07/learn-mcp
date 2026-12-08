@@ -3,6 +3,9 @@
   "name": "learn-mcp-step-04",
   "main": "src/index.ts",
   "compatibility_date": "2026-12-08",
+  "alias": {
+    "zod/v4": "zod"
+  },
   "kv_namespaces": [
     {
       "binding": "NOTES",
