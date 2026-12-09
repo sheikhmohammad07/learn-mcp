@@ -1,6 +1,10 @@
-# Owner connection for migration and seed scripts only. Never use in the Worker.
-DATABASE_URL=postgresql://migration_owner:password@host/dbname?sslmode=require
+# Owner connections for migrations and seeding only. DATABASE_URL is the dev branch used locally.
+# Use `npm run db:migrate -- --production` to target this production connection.
+DATABASE_URL=postgresql://neondb_owner:password@step-06-dev-host/neondb?sslmode=require
+PRODUCTION_DATABASE_URL=postgresql://neondb_owner:password@step-06-host/neondb?sslmode=require
 # Set when running `npm run db:migrate` to provision the connector login.
 CONNECTOR_DATABASE_PASSWORD=replace-with-a-random-password
+# Used only when creating the production Hyperdrive config.
+PRODUCTION_CONNECTOR_URL=postgresql://stockroom_step_06_connector:password@step-06-host/neondb?sslmode=require
 # Local Wrangler override: point HYPERDRIVE at the step-06-dev branch.
-CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE=postgresql://connector:password@dev-host/dbname?sslmode=require
+CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE=postgresql://stockroom_step_06_connector:password@step-06-dev-host/neondb?sslmode=require

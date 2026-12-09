@@ -9,7 +9,7 @@ export async function configureConnectorLogin(client: Client, password?: string)
     throw new Error("CONNECTOR_DATABASE_PASSWORD must contain at least 32 characters once the connector role exists.");
   }
   const statement = await client.query<{ sql: string }>(
-    "SELECT format('ALTER ROLE %I LOGIN PASSWORD %L', $1, $2) AS sql",
+    "SELECT format('ALTER ROLE %I LOGIN PASSWORD %L', $1::text, $2::text) AS sql",
     [connectorRoleName, password],
   );
   await client.query(statement.rows[0].sql);

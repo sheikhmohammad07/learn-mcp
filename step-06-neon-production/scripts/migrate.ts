@@ -59,12 +59,13 @@ export async function applyMigrations(client: Client, through?: string): Promise
 }
 
 async function main() {
+  const productionTarget = process.argv.includes("--production");
   const targetFlag = process.argv.indexOf("--to");
   const through = targetFlag >= 0 ? process.argv[targetFlag + 1] : undefined;
   if (targetFlag >= 0 && !through) {
     throw new Error("Pass the migration filename after --to, for example --to 002_first_normal_form.sql.");
   }
-  const connectionString = await requireSetting("DATABASE_URL");
+  const connectionString = await requireSetting(productionTarget ? "PRODUCTION_DATABASE_URL" : "DATABASE_URL");
   const client = new Client({ connectionString });
   client.on("error", (error: Error) => console.error("Migration database connection error:", error.message));
   await client.connect();
