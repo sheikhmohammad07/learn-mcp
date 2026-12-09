@@ -1,18 +1,19 @@
 import { env } from "cloudflare:workers";
-import type { Client as PgClient } from "pg";
+import type { Client } from "pg";
+import type { TenantContext } from "./tenant-security";
+import { runTenantTransaction } from "./tenant-db";
 
-export async function withDatabase<T>(
-  work: (client: PgClient) => Promise<T>,
+export async function withTenantDatabase<T>(
+  tenant: Pick<TenantContext, "orgId">,
+  work: (client: Client) => Promise<T>,
 ): Promise<T> {
   const { Client } = await import("pg");
-  const client = new Client({ connectionString: env.DATABASE_URL });
-  client.on("error", (error: Error) => {
-    console.error("Postgres connection reported an error:", error.message);
-  });
+  const client = new Client({ connectionString: env.HYPERDRIVE.connectionString });
+  client.on("error", () => console.error("Hyperdrive database connection reported an error."));
 
   try {
     await client.connect();
-    return await work(client);
+    return await runTenantTransaction(client, tenant.orgId, work);
   } finally {
     await client.end().catch(() => undefined);
   }

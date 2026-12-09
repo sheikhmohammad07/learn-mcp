@@ -5,7 +5,7 @@
   "compatibility_date": "2026-12-09",
   "compatibility_flags": ["fetch_redirect_error"],
   "secrets": {
-    "required": ["BETTER_AUTH_SECRET", "BETTER_AUTH_URL", "DATABASE_URL"]
+    "required": ["BETTER_AUTH_SECRET", "BETTER_AUTH_URL"]
   },
   "vars": {
     // HTTPS origins of company identity providers the server may fetch
@@ -21,6 +21,15 @@
       "binding": "AUTH_DB",
       "database_name": "learn-mcp-step-06-auth",
       "database_id": "f6364e56-112d-4907-9549-16b28726dc8a"
+    }
+  ],
+  // Create this configuration with `wrangler hyperdrive create` and
+  // `--caching-disabled`, then replace the placeholder with its ID.
+  "hyperdrive": [
+    {
+      "binding": "HYPERDRIVE",
+      "id": "REPLACE_WITH_STEP_06_PRODUCTION_HYPERDRIVE_ID",
+      "localConnectionString": "postgresql://test:test@127.0.0.1:5432/learn_mcp_test"
     }
   ]
 }
