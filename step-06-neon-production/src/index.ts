@@ -12,8 +12,8 @@ import {
   type SSORegistrationDeps,
 } from "./sso-registration";
 import { listCompanyMembers, type TenantContext } from "./tenant-security";
-import { withDatabase } from "./database";
-import { answerBusinessQuestion, businessQuestions, compareSalesDesigns, describeSalesSchema } from "./sales";
+import { withTenantDatabase } from "./database";
+import { answerBusinessQuestion, businessQuestions, compareSalesDesigns, createOrder, describeSalesSchema, getSalesSummary, listOrders } from "./sales";
 
 const rowSchema = z.record(z.string(), z.unknown());
 
@@ -55,7 +55,11 @@ function formatRows(rows: Record<string, unknown>[]): string {
 }
 
 async function databaseErrorResult(error: unknown) {
-  console.error("Sales database request failed:", error);
+  if (error instanceof Error && error.message === "CUSTOMER_OR_PRODUCT_UNAVAILABLE") {
+    return errorResult("The customer or a product was not found for this company.");
+  }
+  if (error instanceof RangeError) return errorResult(error.message);
+  console.error("Sales database request failed.");
   return errorResult("The sales database could not complete this request. Check the database connection and try again.");
 }
 
@@ -76,8 +80,8 @@ function createServer(): McpServer {
     },
     async () => {
       try {
-        currentTenant();
-        const schema = await withDatabase(describeSalesSchema);
+        const tenant = currentTenant();
+        const schema = await withTenantDatabase(tenant, describeSalesSchema);
         return {
           content: [{ type: "text", text: formatSchema(schema) }],
           structuredContent: schema,
@@ -103,7 +107,7 @@ function createServer(): McpServer {
     async ({ question, year }) => {
       try {
         const tenant = currentTenant();
-        const rows = await withDatabase((client) => answerBusinessQuestion(client, tenant.orgId, question, year));
+        const rows = await withTenantDatabase(tenant, (client) => answerBusinessQuestion(client, tenant.orgId, question, year));
         return {
           content: [{ type: "text", text: `${question} for ${year} (${rows.length} row${rows.length === 1 ? "" : "s"}):\n${formatRows(rows)}` }],
           structuredContent: { rows },
@@ -136,10 +140,113 @@ function createServer(): McpServer {
     async ({ question, year }) => {
       try {
         const tenant = currentTenant();
-        const comparison = await withDatabase((client) => compareSalesDesigns(client, tenant.orgId, question, year));
+        const comparison = await withTenantDatabase(tenant, (client) => compareSalesDesigns(client, tenant.orgId, question, year));
         return {
           content: [{ type: "text", text: `${question} comparison for ${year}:\n${JSON.stringify(comparison, null, 2)}` }],
           structuredContent: comparison,
+        };
+      } catch (error) {
+        return databaseErrorResult(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    "list_orders",
+    {
+      title: "List company orders",
+      description: "List this company's orders with optional half-open date range, customer, and product filters. Results use stable cursor pagination; continue with nextCursor until hasMore is false.",
+      inputSchema: z.object({
+        fromDate: z.iso.date().optional().describe("Include orders on or after this date"),
+        toDate: z.iso.date().optional().describe("Exclude orders on or after this date"),
+        customerId: z.string().regex(/^\d+$/).max(20).optional(),
+        productId: z.string().regex(/^\d+$/).max(20).optional(),
+        pageSize: z.number().int().min(1).max(100).default(25),
+        cursor: z.string().min(1).max(512).optional(),
+      }).strict().refine((value) => !value.fromDate || !value.toDate || value.fromDate < value.toDate, {
+        message: "toDate must be later than fromDate.", path: ["toDate"],
+      }),
+      outputSchema: z.object({
+        orders: z.array(rowSchema),
+        hasMore: z.boolean(),
+        nextCursor: z.string().nullable(),
+        pageRevenue: z.string(),
+      }),
+      annotations: { title: "List company orders", readOnlyHint: true, destructiveHint: false },
+    },
+    async ({ fromDate, toDate, customerId, productId, pageSize, cursor }) => {
+      try {
+        const tenant = currentTenant();
+        const result = await withTenantDatabase(tenant, (client) => listOrders(client, tenant.orgId, {
+          fromDate, toDate, customerId, productId, limit: pageSize, cursor,
+        }));
+        return {
+          content: [{ type: "text", text: `Orders (${result.orders.length} on this page; revenue ${result.pageRevenue}):\n${formatRows(result.orders)}` }],
+          structuredContent: result,
+        };
+      } catch (error) {
+        return databaseErrorResult(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    "get_sales_summary",
+    {
+      title: "Summarize company sales",
+      description: "Summarize this company's sales over a date range by month, product, or customer. The end date is exclusive and results are bounded to 100 groups.",
+      inputSchema: z.object({
+        fromDate: z.iso.date(),
+        toDate: z.iso.date(),
+        groupBy: z.enum(["month", "product", "customer"]),
+      }).strict().refine((value) => value.fromDate < value.toDate, {
+        message: "toDate must be later than fromDate.", path: ["toDate"],
+      }),
+      outputSchema: z.object({ rows: z.array(rowSchema) }),
+      annotations: { title: "Summarize company sales", readOnlyHint: true, destructiveHint: false },
+    },
+    async ({ fromDate, toDate, groupBy }) => {
+      try {
+        const tenant = currentTenant();
+        const rows = await withTenantDatabase(tenant, (client) =>
+          getSalesSummary(client, tenant.orgId, fromDate, toDate, groupBy));
+        return {
+          content: [{ type: "text", text: `${groupBy} sales from ${fromDate} to ${toDate}:\n${formatRows(rows)}` }],
+          structuredContent: { rows },
+        };
+      } catch (error) {
+        return databaseErrorResult(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    "create_order",
+    {
+      title: "Create a company order",
+      description: "Create an order for a customer in the signed-in company. Product prices are read from the current catalog and copied to the order lines. The order and all lines commit together or not at all.",
+      inputSchema: z.object({
+        customerId: z.string().regex(/^\d+$/).max(20),
+        orderDate: z.iso.date().optional(),
+        items: z.array(z.object({
+          productId: z.string().regex(/^\d+$/).max(20),
+          quantity: z.number().int().min(1).max(10_000),
+        }).strict()).min(1).max(50).refine(
+          (items) => new Set(items.map((item) => item.productId)).size === items.length,
+          "Each product may appear only once; combine its quantities.",
+        ),
+      }).strict(),
+      outputSchema: z.object({ orderId: z.string(), orderDate: z.string(), lineCount: z.number().int(), total: z.string() }),
+      annotations: { title: "Create a company order", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    },
+    async ({ customerId, orderDate, items }) => {
+      try {
+        const tenant = currentTenant();
+        const input = { customerId, orderDate: orderDate ?? new Date().toISOString().slice(0, 10), items };
+        const result = await withTenantDatabase(tenant, (client) => createOrder(client, tenant.orgId, input));
+        return {
+          content: [{ type: "text", text: `Created order ${result.orderId} with ${result.lineCount} line(s), total ${result.total}.` }],
+          structuredContent: result,
         };
       } catch (error) {
         return databaseErrorResult(error);

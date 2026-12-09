@@ -1,5 +1,174 @@
 import type { Client } from "pg";
 
+export type OrderFilters = {
+  fromDate?: string;
+  toDate?: string;
+  customerId?: string;
+  productId?: string;
+  limit: number;
+  cursor?: string;
+};
+
+type CursorPayload = {
+  orderDate: string;
+  orderId: string;
+  filters: string;
+};
+
+function normalizedFilters(filters: OrderFilters): string {
+  return JSON.stringify({
+    fromDate: filters.fromDate ?? null,
+    toDate: filters.toDate ?? null,
+    customerId: filters.customerId ?? null,
+    productId: filters.productId ?? null,
+  });
+}
+
+function encodeCursor(payload: CursorPayload): string {
+  return btoa(JSON.stringify(payload)).replace(/=/g, "").replace(/\+/g, "-").replace(/\//g, "_");
+}
+
+function decodeCursor(cursor: string, filters: OrderFilters): CursorPayload {
+  try {
+    const base64 = cursor.replace(/-/g, "+").replace(/_/g, "/");
+    const payload = JSON.parse(atob(base64.padEnd(Math.ceil(base64.length / 4) * 4, "="))) as Partial<CursorPayload>;
+    if (
+      typeof payload.orderDate !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(payload.orderDate) ||
+      typeof payload.orderId !== "string" || !/^\d+$/.test(payload.orderId) ||
+      payload.filters !== normalizedFilters(filters)
+    ) throw new Error("invalid cursor");
+    return payload as CursorPayload;
+  } catch {
+    throw new RangeError("The cursor is invalid or does not match these filters. Start again without a cursor.");
+  }
+}
+
+export async function listOrders(client: Client, orgId: string, filters: OrderFilters) {
+  const values: unknown[] = [orgId];
+  const clauses = ["o.org_id = $1"];
+  const add = (value: unknown) => {
+    values.push(value);
+    return `$${values.length}`;
+  };
+
+  if (filters.fromDate) clauses.push(`o.order_date >= ${add(filters.fromDate)}::date`);
+  if (filters.toDate) clauses.push(`o.order_date < ${add(filters.toDate)}::date`);
+  if (filters.customerId) clauses.push(`o.customer_id = ${add(filters.customerId)}::bigint`);
+  if (filters.productId) {
+    const productParam = add(filters.productId);
+    clauses.push(`EXISTS (SELECT 1 FROM order_items fi WHERE fi.org_id = o.org_id AND fi.order_id = o.order_id AND fi.product_id = ${productParam}::bigint)`);
+  }
+  if (filters.cursor) {
+    const cursor = decodeCursor(filters.cursor, filters);
+    clauses.push(`(o.order_date, o.order_id) < (${add(cursor.orderDate)}::date, ${add(cursor.orderId)}::integer)`);
+  }
+
+  const limitParam = add(filters.limit + 1);
+  const result = await client.query(
+    `SELECT o.order_id::text AS order_id, o.order_date::text AS order_date,
+            o.customer_id::text AS customer_id, c.customer_name,
+            count(i.line_number)::integer AS item_count,
+            coalesce(sum(i.quantity * i.unit_price), 0)::numeric(12,2)::text AS total
+       FROM orders o
+       JOIN customers c ON c.org_id = o.org_id AND c.customer_id = o.customer_id
+       LEFT JOIN order_items i ON i.org_id = o.org_id AND i.order_id = o.order_id
+      WHERE ${clauses.join(" AND ")}
+      GROUP BY o.org_id, o.order_id, o.order_date, o.customer_id, c.customer_name
+      ORDER BY o.order_date DESC, o.order_id DESC
+      LIMIT ${limitParam}`,
+    values,
+  );
+  const hasMore = result.rows.length > filters.limit;
+  const orders = result.rows.slice(0, filters.limit) as Array<Record<string, unknown> & { order_id: string; order_date: string; total: string }>;
+  const last = orders.at(-1);
+  const nextCursor = hasMore && last
+    ? encodeCursor({ orderDate: last.order_date, orderId: last.order_id, filters: normalizedFilters(filters) })
+    : null;
+  const pageRevenue = orders.reduce((sum, order) => sum + Number(order.total), 0).toFixed(2);
+  return { orders, hasMore, nextCursor, pageRevenue };
+}
+
+export type SalesGroup = "month" | "product" | "customer";
+
+export async function getSalesSummary(
+  client: Client,
+  orgId: string,
+  fromDate: string,
+  toDate: string,
+  groupBy: SalesGroup,
+) {
+  const queries: Record<SalesGroup, string> = {
+    month: `SELECT date_trunc('month', o.order_date)::date::text AS label,
+                   count(DISTINCT o.order_id)::bigint::text AS order_count,
+                   coalesce(sum(i.quantity), 0)::bigint::text AS units,
+                   coalesce(sum(i.quantity * i.unit_price), 0)::numeric(12,2)::text AS revenue
+              FROM orders o JOIN order_items i USING (org_id, order_id)
+             WHERE o.org_id = $1 AND o.order_date >= $2::date AND o.order_date < $3::date
+             GROUP BY 1 ORDER BY 1`,
+    product: `SELECT p.product_name AS label, p.product_id::text AS product_id, p.product_sku,
+                     count(DISTINCT o.order_id)::bigint::text AS order_count,
+                     sum(i.quantity)::bigint::text AS units,
+                     sum(i.quantity * i.unit_price)::numeric(12,2)::text AS revenue
+                FROM order_items i JOIN products p USING (org_id, product_id)
+                JOIN orders o USING (org_id, order_id)
+               WHERE i.org_id = $1 AND o.order_date >= $2::date AND o.order_date < $3::date
+                GROUP BY p.product_id, p.product_sku, p.product_name ORDER BY revenue DESC, label LIMIT 100`,
+    customer: `SELECT c.customer_name AS label, c.customer_id::text AS customer_id,
+                      count(DISTINCT o.order_id)::bigint::text AS order_count,
+                      coalesce(sum(i.quantity), 0)::bigint::text AS units,
+                      coalesce(sum(i.quantity * i.unit_price), 0)::numeric(12,2)::text AS revenue
+                 FROM customers c JOIN orders o USING (org_id, customer_id)
+                 JOIN order_items i USING (org_id, order_id)
+                WHERE c.org_id = $1 AND o.order_date >= $2::date AND o.order_date < $3::date
+                GROUP BY c.customer_id, c.customer_name ORDER BY revenue DESC, label LIMIT 100`,
+  };
+  const result = await client.query(queries[groupBy], [orgId, fromDate, toDate]);
+  return result.rows;
+}
+
+export type NewOrder = {
+  customerId: string;
+  orderDate: string;
+  items: Array<{ productId: string; quantity: number }>;
+};
+
+export async function createOrder(client: Client, orgId: string, input: NewOrder) {
+  const customer = await client.query(
+    "SELECT 1 FROM customers WHERE org_id = $1 AND customer_id = $2::bigint",
+    [orgId, input.customerId],
+  );
+  if (customer.rowCount !== 1) throw new Error("CUSTOMER_OR_PRODUCT_UNAVAILABLE");
+
+  const productIds = input.items.map((item) => item.productId);
+  const products = await client.query<{ product_id: string; list_price: string }>(
+    "SELECT product_id::text, list_price::text FROM products WHERE org_id = $1 AND product_id = ANY($2::bigint[])",
+    [orgId, productIds],
+  );
+  const prices = new Map(products.rows.map((product) => [product.product_id, product.list_price]));
+  if (prices.size !== new Set(productIds).size || productIds.some((id) => !prices.has(id))) {
+    throw new Error("CUSTOMER_OR_PRODUCT_UNAVAILABLE");
+  }
+
+  const order = await client.query<{ order_id: string }>(
+    "INSERT INTO orders (org_id, customer_id, order_date) VALUES ($1, $2::bigint, $3::date) RETURNING order_id::text",
+    [orgId, input.customerId, input.orderDate],
+  );
+  const orderId = order.rows[0]?.order_id;
+  if (!orderId) throw new Error("ORDER_CREATE_FAILED");
+
+  let total = 0;
+  for (const [index, item] of input.items.entries()) {
+    const price = prices.get(item.productId);
+    if (!price) throw new Error("CUSTOMER_OR_PRODUCT_UNAVAILABLE");
+    await client.query(
+      "INSERT INTO order_items (org_id, order_id, line_number, product_id, quantity, unit_price) VALUES ($1, $2::integer, $3, $4::bigint, $5, $6::numeric)",
+      [orgId, orderId, index + 1, item.productId, item.quantity, price],
+    );
+    total += Number(price) * item.quantity;
+  }
+  return { orderId, orderDate: input.orderDate, lineCount: input.items.length, total: total.toFixed(2) };
+}
+
 export const businessQuestions = [
   "monthly_revenue",
   "top_products",
