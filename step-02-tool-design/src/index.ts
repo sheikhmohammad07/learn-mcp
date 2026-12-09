@@ -83,12 +83,17 @@ function createServer(): McpServer {
         updatedAt: key.metadata?.updatedAt ?? "1970-01-01T00:00:00.000Z",
       }));
       const nextCursor = page.list_complete ? null : (page.cursor ?? null);
+      const summary = notes.length
+        ? notes
+            .map((note) => `- ${note.title} (ID: ${note.id}; updated: ${note.updatedAt})`)
+            .join("\n")
+        : "No saved notes were found.";
 
       return {
         content: [
           {
             type: "text",
-            text: `Found ${notes.length} note summaries${nextCursor ? ". More notes are available." : "."}`,
+            text: `Found ${notes.length} saved note${notes.length === 1 ? "" : "s"}:\n${summary}${nextCursor ? "\nMore notes are available; use the returned cursor to continue." : ""}`,
           },
         ],
         structuredContent: { notes, nextCursor },
@@ -128,7 +133,7 @@ function createServer(): McpServer {
         content: [
           {
             type: "text",
-            text: `Retrieved note “${result.data.title}” (${result.data.id}). Full contents are in the structured result.`,
+            text: `Note: ${result.data.title}\nID: ${result.data.id}\nUpdated: ${result.data.updatedAt}\n\n${result.data.content}`,
           },
         ],
         structuredContent: { note: result.data },
