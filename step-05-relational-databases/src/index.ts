@@ -29,6 +29,31 @@ function errorResult(message: string) {
   return { isError: true, content: [{ type: "text" as const, text: message }] };
 }
 
+function formatSchema(schema: { columns: Record<string, unknown>[]; constraints: Record<string, unknown>[] }): string {
+  const tables = new Map<string, string[]>();
+  for (const column of schema.columns) {
+    const name = `${String(column.table_schema)}.${String(column.table_name)}`;
+    const nullable = column.is_nullable === "NO" ? " NOT NULL" : " NULL";
+    const entry = `${String(column.column_name)} ${String(column.data_type)}${nullable}`;
+    tables.set(name, [...(tables.get(name) ?? []), entry]);
+  }
+
+  const tableLines = [...tables].map(([name, columns]) => `- ${name}: ${columns.join(", ")}`);
+  const constraintLines = schema.constraints.map((constraint) =>
+    `- ${String(constraint.table_schema)}.${String(constraint.table_name)}: ${String(constraint.constraint_type)} ${String(constraint.constraint_name)} — ${String(constraint.definition)}`,
+  );
+  return [
+    "Sales schema columns (NOT NULL marks required values):",
+    ...(tableLines.length ? tableLines : ["- No matching tables found."]),
+    "Keys and constraints (definitions show the key columns and foreign-key targets, including org_id):",
+    ...(constraintLines.length ? constraintLines : ["- No constraints found."]),
+  ].join("\n");
+}
+
+function formatRows(rows: Record<string, unknown>[]): string {
+  return rows.length ? JSON.stringify(rows, null, 2) : "No matching rows.";
+}
+
 async function databaseErrorResult(error: unknown) {
   console.error("Sales database request failed:", error);
   return errorResult("The sales database could not complete this request. Check the database connection and try again.");
@@ -54,7 +79,7 @@ function createServer(): McpServer {
         currentTenant();
         const schema = await withDatabase(describeSalesSchema);
         return {
-          content: [{ type: "text", text: `Found ${schema.columns.length} columns across the sales schema.` }],
+          content: [{ type: "text", text: formatSchema(schema) }],
           structuredContent: schema,
         };
       } catch (error) {
@@ -80,7 +105,7 @@ function createServer(): McpServer {
         const tenant = currentTenant();
         const rows = await withDatabase((client) => answerBusinessQuestion(client, tenant.orgId, question, year));
         return {
-          content: [{ type: "text", text: `${question} returned ${rows.length} result row${rows.length === 1 ? "" : "s"} for ${year}.` }],
+          content: [{ type: "text", text: `${question} for ${year} (${rows.length} row${rows.length === 1 ? "" : "s"}):\n${formatRows(rows)}` }],
           structuredContent: { rows },
         };
       } catch (error) {
@@ -113,12 +138,7 @@ function createServer(): McpServer {
         const tenant = currentTenant();
         const comparison = await withDatabase((client) => compareSalesDesigns(client, tenant.orgId, question, year));
         return {
-          content: [{
-            type: "text",
-            text: comparison.matches
-              ? `${question} matches between the flat and normalized designs for ${year}.`
-              : `${question} differs between the designs for ${year}; inspect the returned rows and anomalies.`,
-          }],
+          content: [{ type: "text", text: `${question} comparison for ${year}:\n${JSON.stringify(comparison, null, 2)}` }],
           structuredContent: comparison,
         };
       } catch (error) {
@@ -144,7 +164,7 @@ function createServer(): McpServer {
       const result = await listCompanyMembers(env.AUTH_DB, tenant, limit);
       if (result.isError) return result;
       return {
-        content: [{ type: "text", text: `Found ${result.members.length} company members.` }],
+        content: [{ type: "text", text: `Company members (${result.members.length}):\n${JSON.stringify(result.members, null, 2)}` }],
         structuredContent: { members: result.members },
       };
     },

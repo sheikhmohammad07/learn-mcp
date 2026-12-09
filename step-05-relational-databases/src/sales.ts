@@ -24,16 +24,24 @@ export async function describeSalesSchema(client: Client) {
       ORDER BY table_schema, table_name, ordinal_position`,
   );
   const constraints = await client.query(
-    `SELECT tc.table_schema, tc.table_name, tc.constraint_type, tc.constraint_name,
-            kcu.column_name
-       FROM information_schema.table_constraints AS tc
-       LEFT JOIN information_schema.key_column_usage AS kcu
-         ON kcu.constraint_schema = tc.constraint_schema
-        AND kcu.constraint_name = tc.constraint_name
-        AND kcu.table_name = tc.table_name
-      WHERE tc.table_schema IN ('public', 'staging')
-        AND tc.table_name IN ('customers', 'categories', 'products', 'orders', 'order_items', 'flat_sales', 'flat_sales_1nf', 'orders_2nf', 'products_2nf', 'order_items_2nf')
-      ORDER BY tc.table_schema, tc.table_name, tc.constraint_name, kcu.ordinal_position`,
+    `SELECT n.nspname AS table_schema,
+            t.relname AS table_name,
+            CASE c.contype
+              WHEN 'p' THEN 'PRIMARY KEY'
+              WHEN 'f' THEN 'FOREIGN KEY'
+              WHEN 'u' THEN 'UNIQUE'
+              WHEN 'c' THEN 'CHECK'
+              ELSE c.contype::text
+            END AS constraint_type,
+            c.conname AS constraint_name,
+            pg_get_constraintdef(c.oid, true) AS definition
+       FROM pg_constraint AS c
+       JOIN pg_class AS t ON t.oid = c.conrelid
+       JOIN pg_namespace AS n ON n.oid = t.relnamespace
+      WHERE n.nspname IN ('public', 'staging')
+        AND t.relname = ANY($1::text[])
+      ORDER BY n.nspname, t.relname, c.conname`,
+    [["customers", "categories", "products", "orders", "order_items", "flat_sales", "flat_sales_1nf", "orders_2nf", "products_2nf", "order_items_2nf"]],
   );
   return { columns: result.rows, constraints: constraints.rows };
 }
