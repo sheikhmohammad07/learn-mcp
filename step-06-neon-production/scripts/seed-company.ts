@@ -2,7 +2,7 @@ import { pathToFileURL } from "node:url";
 import type { Client } from "pg";
 import { Client as PgClient } from "pg";
 import { requireSetting } from "./database-config";
-import { runTenantTransaction } from "../src/tenant-db";
+import { forTenant } from "../src/tenant-db";
 
 type Row = Record<string, unknown>;
 
@@ -24,7 +24,7 @@ async function copyStagingRows(client: Client, table: (typeof stagingTables)[num
 }
 
 export async function seedCompany(client: Client, targetOrgId: string): Promise<void> {
-  const source = await runTenantTransaction(client, "demo-stockroom", async (tx) => {
+  const source = await forTenant({ client, orgId: "demo-stockroom" }, async (tx) => {
     const staged: Record<(typeof stagingTables)[number], Row[]> = {
       "staging.flat_sales": [],
       "staging.flat_sales_1nf": [],
@@ -49,7 +49,7 @@ export async function seedCompany(client: Client, targetOrgId: string): Promise<
     return { staged, customers: customers.rows, categories: categories.rows, products: products.rows, orders: orders.rows, items: items.rows };
   });
 
-  await runTenantTransaction(client, targetOrgId, async (tx) => {
+  await forTenant({ client, orgId: targetOrgId }, async (tx) => {
     for (const table of stagingTables) await copyStagingRows(tx, table, source.staged[table], targetOrgId);
 
     for (const row of source.customers) {

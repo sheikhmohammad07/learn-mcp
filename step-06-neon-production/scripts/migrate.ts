@@ -4,6 +4,7 @@ import { pathToFileURL } from "node:url";
 import { Client } from "pg";
 import { readSetting, requireSetting } from "./database-config";
 import { configureConnectorLogin } from "./connector-role";
+import { forTenant } from "../src/tenant-db";
 
 const migrationsDirectory = new URL("../db/migrations/", import.meta.url);
 
@@ -37,19 +38,14 @@ export async function applyMigrations(client: Client, through?: string): Promise
         continue;
       }
 
-      await client.query("BEGIN");
-      try {
-        await client.query(sql);
-        await client.query(
+      await forTenant({ client, orgId: "demo-stockroom" }, async (tx) => {
+        await tx.query(sql);
+        await tx.query(
           "INSERT INTO public._schema_migrations (filename, checksum) VALUES ($1, $2)",
           [filename, checksum],
         );
-        await client.query("COMMIT");
-        appliedNow.push(filename);
-      } catch (error) {
-        await client.query("ROLLBACK");
-        throw error;
-      }
+      });
+      appliedNow.push(filename);
     }
   } finally {
     await client.query("SELECT pg_advisory_unlock(524005)");
@@ -67,7 +63,7 @@ async function main() {
   }
   const connectionString = await requireSetting(productionTarget ? "PRODUCTION_DATABASE_URL" : "DATABASE_URL");
   const client = new Client({ connectionString });
-  client.on("error", (error: Error) => console.error("Migration database connection error:", error.message));
+  client.on("error", () => console.error("Migration database connection reported an error."));
   await client.connect();
   try {
     const migrations = await applyMigrations(client, through);
@@ -79,8 +75,8 @@ async function main() {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  main().catch((error: unknown) => {
-    console.error("Migration failed:", error);
+  main().catch(() => {
+    console.error("Database migration failed. Check the database configuration and numbered SQL migrations.");
     process.exitCode = 1;
   });
 }

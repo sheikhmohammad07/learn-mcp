@@ -12,7 +12,7 @@ import {
   type SSORegistrationDeps,
 } from "./sso-registration";
 import { listCompanyMembers, type TenantContext } from "./tenant-security";
-import { withTenantDatabase } from "./database";
+import { forTenant } from "./tenant-db";
 import { answerBusinessQuestion, businessQuestions, compareSalesDesigns, createOrder, createOrderInputSchema, describeSalesSchema, getSalesSummary, listOrders } from "./sales";
 
 const rowSchema = z.record(z.string(), z.unknown());
@@ -85,7 +85,7 @@ function createServer(): McpServer {
     async () => {
       try {
         const tenant = currentTenant();
-        const schema = await withTenantDatabase(tenant, describeSalesSchema);
+        const schema = await forTenant({ ...tenant, connectionString: env.HYPERDRIVE.connectionString }, describeSalesSchema);
         return {
           content: [{ type: "text", text: formatSchema(schema) }],
           structuredContent: schema,
@@ -111,7 +111,7 @@ function createServer(): McpServer {
     async ({ question, year }) => {
       try {
         const tenant = currentTenant();
-        const rows = await withTenantDatabase(tenant, (client) => answerBusinessQuestion(client, tenant.orgId, question, year));
+        const rows = await forTenant({ ...tenant, connectionString: env.HYPERDRIVE.connectionString }, (client) => answerBusinessQuestion(client, tenant.orgId, question, year));
         return {
           content: [{ type: "text", text: `${question} for ${year} (${rows.length} row${rows.length === 1 ? "" : "s"}):\n${formatRows(rows)}` }],
           structuredContent: { rows },
@@ -144,7 +144,7 @@ function createServer(): McpServer {
     async ({ question, year }) => {
       try {
         const tenant = currentTenant();
-        const comparison = await withTenantDatabase(tenant, (client) => compareSalesDesigns(client, tenant.orgId, question, year));
+        const comparison = await forTenant({ ...tenant, connectionString: env.HYPERDRIVE.connectionString }, (client) => compareSalesDesigns(client, tenant.orgId, question, year));
         return {
           content: [{ type: "text", text: `${question} comparison for ${year}:\n${JSON.stringify(comparison, null, 2)}` }],
           structuredContent: comparison,
@@ -181,7 +181,7 @@ function createServer(): McpServer {
     async ({ fromDate, toDate, customerId, productId, pageSize, cursor }) => {
       try {
         const tenant = currentTenant();
-        const result = await withTenantDatabase(tenant, (client) => listOrders(client, tenant.orgId, {
+        const result = await forTenant({ ...tenant, connectionString: env.HYPERDRIVE.connectionString }, (client) => listOrders(client, tenant.orgId, {
           fromDate, toDate, customerId, productId, limit: pageSize, cursor,
         }));
         return {
@@ -212,7 +212,7 @@ function createServer(): McpServer {
     async ({ fromDate, toDate, groupBy }) => {
       try {
         const tenant = currentTenant();
-        const rows = await withTenantDatabase(tenant, (client) =>
+        const rows = await forTenant({ ...tenant, connectionString: env.HYPERDRIVE.connectionString }, (client) =>
           getSalesSummary(client, tenant.orgId, fromDate, toDate, groupBy));
         return {
           content: [{ type: "text", text: `${groupBy} sales from ${fromDate} to ${toDate}:\n${formatRows(rows)}` }],
@@ -237,7 +237,7 @@ function createServer(): McpServer {
       try {
         const tenant = currentTenant();
         const input = { customerId, orderDate: orderDate ?? new Date().toISOString().slice(0, 10), items };
-        const result = await withTenantDatabase(tenant, (client) => createOrder(client, tenant.orgId, input));
+        const result = await forTenant({ ...tenant, connectionString: env.HYPERDRIVE.connectionString }, (client) => createOrder(client, tenant.orgId, input));
         return {
           content: [{ type: "text", text: `Created order ${result.orderId} with ${result.lineCount} line(s), total ${result.total}.` }],
           structuredContent: result,
