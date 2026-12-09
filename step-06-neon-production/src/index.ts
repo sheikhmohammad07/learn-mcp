@@ -194,7 +194,7 @@ function createServer(): McpServer {
     "get_sales_summary",
     {
       title: "Summarize company sales",
-      description: "Summarize this company's sales over a date range by month, product, or customer. The end date is exclusive and results are bounded to 100 groups.",
+      description: "Summarize this company's sales over a date range by month, product, or customer. The end date is exclusive; monthly totals reuse the monthly-revenue query, and each grouping is capped at 100 rows.",
       inputSchema: z.object({
         fromDate: z.iso.date(),
         toDate: z.iso.date(),

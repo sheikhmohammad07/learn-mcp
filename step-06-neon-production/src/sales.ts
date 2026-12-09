@@ -97,14 +97,11 @@ export async function getSalesSummary(
   toDate: string,
   groupBy: SalesGroup,
 ) {
-  const queries: Record<SalesGroup, string> = {
-    month: `SELECT date_trunc('month', o.order_date)::date::text AS label,
-                   count(DISTINCT o.order_id)::bigint::text AS order_count,
-                   coalesce(sum(i.quantity), 0)::bigint::text AS units,
-                   coalesce(sum(i.quantity * i.unit_price), 0)::numeric(12,2)::text AS revenue
-              FROM orders o JOIN order_items i USING (org_id, order_id)
-             WHERE o.org_id = $1 AND o.order_date >= $2::date AND o.order_date < $3::date
-             GROUP BY 1 ORDER BY 1`,
+  if (groupBy === "month") {
+    return runBusinessQuestion(client, orgId, "monthly_revenue", fromDate, toDate);
+  }
+
+  const queries: Record<Exclude<SalesGroup, "month">, string> = {
     product: `SELECT p.product_name AS label, p.product_id::text AS product_id, p.product_sku,
                      count(DISTINCT o.order_id)::bigint::text AS order_count,
                      sum(i.quantity)::bigint::text AS units,
@@ -219,7 +216,7 @@ const queryByQuestion: Record<BusinessQuestion, string> = {
   monthly_revenue: `SELECT date_trunc('month', o.order_date)::date AS period, sum(i.quantity * i.unit_price)::numeric(12,2) AS revenue
     FROM orders o JOIN order_items i USING (org_id, order_id)
     WHERE o.org_id = $1 AND o.order_date >= $2 AND o.order_date < $3
-    GROUP BY 1 ORDER BY 1`,
+    GROUP BY 1 ORDER BY 1 LIMIT 100`,
   top_products: `SELECT p.product_name AS label, sum(i.quantity)::bigint AS units, sum(i.quantity * i.unit_price)::numeric(12,2) AS revenue
     FROM order_items i JOIN products p USING (org_id, product_id) JOIN orders o USING (org_id, order_id)
     WHERE i.org_id = $1 AND o.order_date >= $2 AND o.order_date < $3
@@ -318,11 +315,17 @@ export async function answerBusinessQuestion(
   question: BusinessQuestion,
   year: number,
 ) {
-  const result = await client.query(queryByQuestion[question], [
-    orgId,
-    `${year}-01-01`,
-    `${year + 1}-01-01`,
-  ]);
+  return runBusinessQuestion(client, orgId, question, `${year}-01-01`, `${year + 1}-01-01`);
+}
+
+async function runBusinessQuestion(
+  client: Client,
+  orgId: string,
+  question: BusinessQuestion,
+  fromDate: string,
+  toDate: string,
+) {
+  const result = await client.query(queryByQuestion[question], [orgId, fromDate, toDate]);
   return result.rows;
 }
 
