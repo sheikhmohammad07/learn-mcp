@@ -2,7 +2,8 @@ import { createHash } from "node:crypto";
 import { readdir, readFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 import { Client } from "pg";
-import { requireSetting } from "./database-config";
+import { readSetting, requireSetting } from "./database-config";
+import { configureConnectorLogin } from "./connector-role";
 
 const migrationsDirectory = new URL("../db/migrations/", import.meta.url);
 
@@ -69,6 +70,7 @@ async function main() {
   await client.connect();
   try {
     const migrations = await applyMigrations(client, through);
+    await configureConnectorLogin(client, await readSetting("CONNECTOR_DATABASE_PASSWORD"));
     console.log(migrations.length ? `Applied: ${migrations.join(", ")}` : "Database is already up to date.");
   } finally {
     await client.end();

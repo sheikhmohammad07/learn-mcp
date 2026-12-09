@@ -5,7 +5,7 @@ export async function readSetting(name: string): Promise<string | undefined> {
   if (fromEnvironment) return fromEnvironment;
 
   try {
-    const file = await readFile(new URL("../.dev.vars", import.meta.url), "utf8");
+    const file = await readFile(new URL("../.migration.vars", import.meta.url), "utf8");
     const line = file.split(/\r?\n/).find((entry) => entry.startsWith(`${name}=`));
     return line?.slice(name.length + 1).trim();
   } catch {
@@ -15,6 +15,6 @@ export async function readSetting(name: string): Promise<string | undefined> {
 
 export async function requireSetting(name: string): Promise<string> {
   const value = await readSetting(name);
-  if (!value) throw new Error(`${name} is required. Set it in the environment or the git-ignored .dev.vars file.`);
+  if (!value) throw new Error(`${name} is required. Set it in the environment or the git-ignored .migration.vars file.`);
   return value;
 }

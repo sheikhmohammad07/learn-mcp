@@ -1,0 +1,6 @@
+# Owner connection for migration and seed scripts only. Never use in the Worker.
+DATABASE_URL=postgresql://migration_owner:password@host/dbname?sslmode=require
+# Set when running `npm run db:migrate` to provision the connector login.
+CONNECTOR_DATABASE_PASSWORD=replace-with-a-random-password
+# Local Wrangler override: point HYPERDRIVE at the step-06-dev branch.
+CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE=postgresql://connector:password@dev-host/dbname?sslmode=require
