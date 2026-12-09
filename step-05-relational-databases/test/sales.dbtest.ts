@@ -25,7 +25,12 @@ describe("Neon sales queries against disposable Postgres", () => {
   it("applies numbered migrations once and preserves their order", async () => {
     expect(await applyMigrations(client)).toEqual([]);
     const result = await client.query("SELECT filename FROM public._schema_migrations ORDER BY filename");
-    expect(result.rows.map((row) => row.filename)).toEqual(["001_create_flat_sales.sql", "002_normalize_sales.sql"]);
+    expect(result.rows.map((row) => row.filename)).toEqual([
+      "001_create_flat_sales.sql",
+      "002_first_normal_form.sql",
+      "003_second_normal_form.sql",
+      "004_third_normal_form.sql",
+    ]);
   });
 
   it("exposes real table columns and key constraints", async () => {

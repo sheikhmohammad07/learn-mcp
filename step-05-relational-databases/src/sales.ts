@@ -20,7 +20,7 @@ export async function describeSalesSchema(client: Client) {
     `SELECT table_schema, table_name, column_name, data_type, is_nullable
        FROM information_schema.columns
       WHERE table_schema IN ('public', 'staging')
-        AND table_name IN ('customers', 'categories', 'products', 'orders', 'order_items', 'flat_sales')
+        AND table_name IN ('customers', 'categories', 'products', 'orders', 'order_items', 'flat_sales', 'flat_sales_1nf', 'orders_2nf', 'products_2nf', 'order_items_2nf')
       ORDER BY table_schema, table_name, ordinal_position`,
   );
   const constraints = await client.query(
@@ -32,7 +32,7 @@ export async function describeSalesSchema(client: Client) {
         AND kcu.constraint_name = tc.constraint_name
         AND kcu.table_name = tc.table_name
       WHERE tc.table_schema IN ('public', 'staging')
-        AND tc.table_name IN ('customers', 'categories', 'products', 'orders', 'order_items', 'flat_sales')
+        AND tc.table_name IN ('customers', 'categories', 'products', 'orders', 'order_items', 'flat_sales', 'flat_sales_1nf', 'orders_2nf', 'products_2nf', 'order_items_2nf')
       ORDER BY tc.table_schema, tc.table_name, tc.constraint_name, kcu.ordinal_position`,
   );
   return { columns: result.rows, constraints: constraints.rows };
@@ -99,8 +99,14 @@ export async function compareSalesDesigns(client: Client, orgId: string, year: n
   const params = [orgId, `${year}-01-01`, `${year + 1}-01-01`];
   const [flat, normalized] = await Promise.all([
     client.query(
-      `SELECT sum(quantity * unit_price)::numeric(12,2) AS revenue, count(DISTINCT order_id)::bigint AS orders
-         FROM staging.flat_sales WHERE org_id = $1 AND order_date >= $2 AND order_date < $3`,
+      `SELECT sum(item.quantity::integer * item.unit_price::numeric)::numeric(12,2) AS revenue,
+              count(DISTINCT f.order_id)::bigint AS orders
+         FROM staging.flat_sales AS f
+         CROSS JOIN LATERAL unnest(
+           string_to_array(f.quantity, ';'),
+           string_to_array(f.unit_price, ';')
+         ) AS item(quantity, unit_price)
+        WHERE f.org_id = $1 AND f.order_date >= $2 AND f.order_date < $3`,
       params,
     ),
     client.query(

@@ -18,6 +18,10 @@ async function main() {
       [targetOrgId],
     );
     await client.query(
+      "INSERT INTO staging.flat_sales_1nf SELECT $1, order_id, line_number, order_date, customer_name, customer_email, city, product_sku, product_name, category_name, list_price, quantity, unit_price FROM staging.flat_sales_1nf WHERE org_id = 'demo-stockroom' ON CONFLICT (org_id, order_id, line_number) DO NOTHING",
+      [targetOrgId],
+    );
+    await client.query(
       "INSERT INTO customers (org_id, customer_name, email, city) SELECT $1, customer_name, email, city FROM customers WHERE org_id = 'demo-stockroom' ON CONFLICT (org_id, email) DO NOTHING",
       [targetOrgId],
     );
