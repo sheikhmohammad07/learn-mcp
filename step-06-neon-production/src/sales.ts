@@ -1,4 +1,5 @@
 import type { Client } from "pg";
+import { z } from "zod";
 
 export type OrderFilters = {
   fromDate?: string;
@@ -123,20 +124,37 @@ export async function getSalesSummary(
   return result.rows;
 }
 
-export type NewOrder = {
-  customerId: string;
-  orderDate: string;
-  items: Array<{ productId: string; quantity: number }>;
-};
+const postgresBigintId = z.string()
+  .regex(/^[1-9]\d{0,18}$/, "Use a positive database ID with at most 19 digits.")
+  .refine(
+    (value) => !/^[1-9]\d{0,18}$/.test(value) || BigInt(value) <= 9_223_372_036_854_775_807n,
+    "This ID exceeds PostgreSQL's supported range.",
+  );
+
+export const createOrderInputSchema = z.object({
+  customerId: postgresBigintId.describe("The signed-in company's customer ID"),
+  orderDate: z.iso.date().optional().describe("Order date in YYYY-MM-DD format; defaults to today"),
+  items: z.array(z.object({
+    productId: postgresBigintId.describe("A product ID from this company's catalog"),
+    quantity: z.number().int().min(1, "Quantity must be at least 1.").max(10_000, "Quantity cannot exceed 10,000."),
+  }).strict()).min(1, "Add at least one order item.").max(50, "An order can contain at most 50 distinct products.").refine(
+    (items) => new Set(items.map((item) => item.productId)).size === items.length,
+    "Each product may appear only once; combine its quantities.",
+  ),
+}).strict();
+
+export type NewOrder = z.infer<typeof createOrderInputSchema>;
 
 export async function createOrder(client: Client, orgId: string, input: NewOrder) {
+  const validated = createOrderInputSchema.parse(input);
+  const orderDate = validated.orderDate ?? new Date().toISOString().slice(0, 10);
   const customer = await client.query(
     "SELECT 1 FROM customers WHERE org_id = $1 AND customer_id = $2::bigint",
-    [orgId, input.customerId],
+    [orgId, validated.customerId],
   );
   if (customer.rowCount !== 1) throw new Error("CUSTOMER_OR_PRODUCT_UNAVAILABLE");
 
-  const productIds = input.items.map((item) => item.productId);
+  const productIds = validated.items.map((item) => item.productId);
   const products = await client.query<{ product_id: string; list_price: string }>(
     "SELECT product_id::text, list_price::text FROM products WHERE org_id = $1 AND product_id = ANY($2::bigint[])",
     [orgId, productIds],
@@ -148,22 +166,25 @@ export async function createOrder(client: Client, orgId: string, input: NewOrder
 
   const order = await client.query<{ order_id: string }>(
     "INSERT INTO orders (org_id, customer_id, order_date) VALUES ($1, $2::bigint, $3::date) RETURNING order_id::text",
-    [orgId, input.customerId, input.orderDate],
+    [orgId, validated.customerId, orderDate],
   );
   const orderId = order.rows[0]?.order_id;
   if (!orderId) throw new Error("ORDER_CREATE_FAILED");
 
-  let total = 0;
-  for (const [index, item] of input.items.entries()) {
+  let totalCents = 0n;
+  for (const [index, item] of validated.items.entries()) {
     const price = prices.get(item.productId);
     if (!price) throw new Error("CUSTOMER_OR_PRODUCT_UNAVAILABLE");
     await client.query(
       "INSERT INTO order_items (org_id, order_id, line_number, product_id, quantity, unit_price) VALUES ($1, $2::integer, $3, $4::bigint, $5, $6::numeric)",
       [orgId, orderId, index + 1, item.productId, item.quantity, price],
     );
-    total += Number(price) * item.quantity;
+    const [whole, fraction = ""] = price.split(".");
+    const priceCents = BigInt(whole ?? "0") * 100n + BigInt(fraction.padEnd(2, "0").slice(0, 2));
+    totalCents += priceCents * BigInt(item.quantity);
   }
-  return { orderId, orderDate: input.orderDate, lineCount: input.items.length, total: total.toFixed(2) };
+  const total = `${totalCents / 100n}.${(totalCents % 100n).toString().padStart(2, "0")}`;
+  return { orderId, orderDate, lineCount: validated.items.length, total };
 }
 
 export const businessQuestions = [

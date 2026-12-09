@@ -13,7 +13,7 @@ import {
 } from "./sso-registration";
 import { listCompanyMembers, type TenantContext } from "./tenant-security";
 import { withTenantDatabase } from "./database";
-import { answerBusinessQuestion, businessQuestions, compareSalesDesigns, createOrder, describeSalesSchema, getSalesSummary, listOrders } from "./sales";
+import { answerBusinessQuestion, businessQuestions, compareSalesDesigns, createOrder, createOrderInputSchema, describeSalesSchema, getSalesSummary, listOrders } from "./sales";
 
 const rowSchema = z.record(z.string(), z.unknown());
 
@@ -55,6 +55,10 @@ function formatRows(rows: Record<string, unknown>[]): string {
 }
 
 async function databaseErrorResult(error: unknown) {
+  if (error instanceof z.ZodError) {
+    const issues = error.issues.map((issue) => `${issue.path.join(".") || "input"}: ${issue.message}`).join(" ");
+    return errorResult(`Invalid order. Correct the input and try again. ${issues}`);
+  }
   if (error instanceof Error && error.message === "CUSTOMER_OR_PRODUCT_UNAVAILABLE") {
     return errorResult("The customer or a product was not found for this company.");
   }
@@ -225,17 +229,7 @@ function createServer(): McpServer {
     {
       title: "Create a company order",
       description: "Create an order for a customer in the signed-in company. Product prices are read from the current catalog and copied to the order lines. The order and all lines commit together or not at all.",
-      inputSchema: z.object({
-        customerId: z.string().regex(/^\d+$/).max(20),
-        orderDate: z.iso.date().optional(),
-        items: z.array(z.object({
-          productId: z.string().regex(/^\d+$/).max(20),
-          quantity: z.number().int().min(1).max(10_000),
-        }).strict()).min(1).max(50).refine(
-          (items) => new Set(items.map((item) => item.productId)).size === items.length,
-          "Each product may appear only once; combine its quantities.",
-        ),
-      }).strict(),
+      inputSchema: createOrderInputSchema,
       outputSchema: z.object({ orderId: z.string(), orderDate: z.string(), lineCount: z.number().int(), total: z.string() }),
       annotations: { title: "Create a company order", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     },
