@@ -44,13 +44,14 @@ function createServer(): McpServer {
     "describe_schema",
     {
       title: "Describe the sales schema",
-      description: "Show the sales tables, columns, and key constraints. Use this to explain how Stockroom stores sales data; it returns metadata only, never business rows.",
+      description: "Show the shared sales tables, columns, and key constraints used by the signed-in company's sales data. Use this to explain the schema; it returns metadata only, never business rows.",
       inputSchema: z.object({}).strict(),
       outputSchema: z.object({ columns: z.array(rowSchema), constraints: z.array(rowSchema) }),
       annotations: { title: "Describe sales schema", readOnlyHint: true, destructiveHint: false },
     },
     async () => {
       try {
+        currentTenant();
         const schema = await withDatabase(describeSalesSchema);
         return {
           content: [{ type: "text", text: `Found ${schema.columns.length} columns across the sales schema.` }],
@@ -92,19 +93,32 @@ function createServer(): McpServer {
     "compare_designs",
     {
       title: "Compare flat and normalized sales",
-      description: "Compare order count and revenue in the original flat import with the normalized tables for the signed-in company and a calendar year. Use it to show that normalization preserves totals while reducing repeated facts.",
+      description: "Run one named sales question against the original flat import and the normalized tables for the signed-in company and a calendar year. Use this to check whether normalization preserved the answer; inspect the returned differences and anomalies when the two results disagree. Arbitrary SQL is never accepted.",
       inputSchema: z.object({
+        question: z.enum(businessQuestions).describe("The single named sales question to run against both designs"),
         year: z.number().int().min(2000).max(2100).default(2025).describe("Calendar year to compare; defaults to 2025"),
       }).strict(),
-      outputSchema: z.object({ flat: rowSchema, normalized: rowSchema }),
+      outputSchema: z.object({
+        question: z.enum(businessQuestions),
+        flat: z.array(rowSchema),
+        normalized: z.array(rowSchema),
+        differences: z.object({ flatOnly: z.array(rowSchema), normalizedOnly: z.array(rowSchema) }),
+        matches: z.boolean(),
+        anomalies: z.array(z.string()),
+      }),
       annotations: { title: "Compare sales designs", readOnlyHint: true, destructiveHint: false },
     },
-    async ({ year }) => {
+    async ({ question, year }) => {
       try {
         const tenant = currentTenant();
-        const comparison = await withDatabase((client) => compareSalesDesigns(client, tenant.orgId, year));
+        const comparison = await withDatabase((client) => compareSalesDesigns(client, tenant.orgId, question, year));
         return {
-          content: [{ type: "text", text: `Compared the flat and normalized sales totals for ${year}.` }],
+          content: [{
+            type: "text",
+            text: comparison.matches
+              ? `${question} matches between the flat and normalized designs for ${year}.`
+              : `${question} differs between the designs for ${year}; inspect the returned rows and anomalies.`,
+          }],
           structuredContent: comparison,
         };
       } catch (error) {

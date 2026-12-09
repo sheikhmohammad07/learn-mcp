@@ -46,11 +46,15 @@ describe("Neon sales queries against disposable Postgres", () => {
     expect(await answerBusinessQuestion(client, "demo-stockroom' OR '1'='1", "top_products", 2025)).toEqual([]);
   });
 
-  it("preserves revenue and order counts when the flat data is normalized", async () => {
-    const comparison = await compareSalesDesigns(client, "demo-stockroom", 2025);
-    expect(Number(comparison.flat.revenue)).toBeGreaterThan(0);
-    expect(Number(comparison.normalized.revenue)).toBe(Number(comparison.flat.revenue));
-    expect(Number(comparison.normalized.orders)).toBe(Number(comparison.flat.orders));
+  it("compares one named question across the flat and normalized designs", async () => {
+    const comparison = await compareSalesDesigns(client, "demo-stockroom", "monthly_revenue", 2025);
+    expect(comparison.flat.length).toBeGreaterThan(0);
+    expect(comparison.matches).toBe(true);
+    expect(comparison.differences.flatOnly).toEqual([]);
+    expect(comparison.differences.normalizedOnly).toEqual([]);
+    const flatRevenue = comparison.flat.reduce((total, row) => total + Number(row.revenue), 0);
+    const normalizedRevenue = comparison.normalized.reduce((total, row) => total + Number(row.revenue), 0);
+    expect(normalizedRevenue).toBe(flatRevenue);
   });
 
   it("enforces company-scoped foreign keys in Postgres", async () => {
