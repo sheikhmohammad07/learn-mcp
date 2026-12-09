@@ -5,7 +5,7 @@
   "compatibility_date": "2026-12-08",
   "compatibility_flags": ["fetch_redirect_error"],
   "secrets": {
-    "required": ["BETTER_AUTH_SECRET", "BETTER_AUTH_URL"]
+    "required": ["BETTER_AUTH_SECRET", "BETTER_AUTH_URL", "DATABASE_URL"]
   },
   "vars": {
     // HTTPS origins of company identity providers the server may fetch
@@ -16,12 +16,6 @@
   "alias": {
     "zod/v4": "zod"
   },
-  "kv_namespaces": [
-    {
-      "binding": "NOTES",
-      "id": "REPLACE_WITH_STEP_05_NOTES_KV_NAMESPACE_ID"
-    }
-  ],
   "d1_databases": [
     {
       "binding": "AUTH_DB",

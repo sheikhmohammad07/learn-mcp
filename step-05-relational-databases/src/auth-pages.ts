@@ -96,7 +96,7 @@ export function consentPage(): Response {
 }
 
 export function selectCompanyPage(): Response {
-  const body = `<p>Choose the company whose notes this connector may access.</p><div id="companies">Loading your companies…</div>`;
+  const body = `<p>Choose the company whose sales data this connector may access.</p><div id="companies">Loading your companies…</div>`;
   const script = sharedScript + `
     async function load(){try{const response=await fetch("/api/auth/organization/list",{credentials:"same-origin"});const items=await response.json();
       if(!response.ok)throw new Error(items.message||"Could not load companies");
