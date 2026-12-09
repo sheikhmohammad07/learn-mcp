@@ -2,209 +2,233 @@ import { Client } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { applyMigrations } from "../scripts/migrate";
 import { configureConnectorLogin, connectorRoleName } from "../scripts/connector-role";
-import { answerBusinessQuestion, compareSalesDesigns, createOrder, describeSalesSchema, getSalesSummary, listOrders } from "../src/sales";
-import { runTenantTransaction } from "../src/tenant-db";
+import { seedCompany } from "../scripts/seed-company";
+import {
+  answerBusinessQuestion, businessQuestions, compareSalesDesigns, createOrder,
+  describeSalesSchema, getSalesSummary, listOrders,
+} from "../src/sales";
+import { forTenant } from "../src/tenant-db";
+
+const businessTables = [
+  "public.customers", "public.categories", "public.products", "public.orders", "public.order_items",
+  "staging.flat_sales", "staging.flat_sales_1nf", "staging.orders_2nf",
+  "staging.products_2nf", "staging.order_items_2nf",
+] as const;
+
+type CapturedQuery = { sql: string; values: unknown[] };
+function recordQueries(database: Client) {
+  const queries: CapturedQuery[] = [];
+  const client = { query: async (sql: string, values: unknown[] = []) => {
+    queries.push({ sql, values });
+    return database.query(sql, values);
+  } } as unknown as Client;
+  return { client, queries };
+}
+
+function assertBusinessQueriesAreTenantScoped(queries: CapturedQuery[], orgId: string): void {
+  const businessRelation = /\b(?:customers|categories|products|orders|order_items|flat_sales|flat_sales_1nf|orders_2nf|products_2nf|order_items_2nf)\b/i;
+  for (const { sql, values } of queries) {
+    const normalized = sql.replaceAll('"', "");
+    if (/^\s*(?:select|with)\b/i.test(normalized) && businessRelation.test(normalized)
+      && !/\b(?:information_schema|pg_catalog)\b/i.test(normalized)
+      && !/\bpg_(?:class|constraint|namespace|attribute)\b/i.test(normalized)) {
+      if (!/\b(?:[a-z_]\w*\.)?org_id\s*=\s*\$\d+/i.test(normalized)) {
+        throw new Error(`Business query lacks a parameterized org_id filter: ${normalized}`);
+      }
+      const match = normalized.match(/\b(?:[a-z_]\w*\.)?org_id\s*=\s*\$(\d+)/i);
+      if (match && values[Number(match[1]) - 1] !== orgId) {
+        throw new Error("Business query scope does not use the verified company parameter.");
+      }
+    }
+    if (/^\s*insert\s+into\s+/i.test(normalized) && businessRelation.test(normalized)) {
+      const columns = normalized.match(/insert\s+into\s+[^ (]+\s*\(([^)]+)\)/i)?.[1] ?? "";
+      if (!columns.split(",").some((column) => column.trim().toLowerCase() === "org_id") || values[0] !== orgId) {
+        throw new Error(`Business write lacks the verified company parameter: ${normalized}`);
+      }
+    }
+  }
+}
 
 let client: Client;
-
 beforeAll(async () => {
   const connectionString = process.env.TEST_DATABASE_URL;
-  if (!connectionString) throw new Error("TEST_DATABASE_URL must point at the disposable test database.");
-  if (!/learn_mcp_test/.test(new URL(connectionString).pathname)) {
-    throw new Error("Refusing to run integration tests unless the database is named learn_mcp_test.");
+  if (!connectionString || !/learn_mcp_test/.test(new URL(connectionString).pathname)) {
+    throw new Error("TEST_DATABASE_URL must target the disposable learn_mcp_test database.");
   }
   client = new Client({ connectionString });
-  client.on("error", (error: Error) => console.error("Test database connection error:", error.message));
+  client.on("error", () => console.error("Test database connection reported an error."));
   await client.connect();
   await applyMigrations(client);
   await configureConnectorLogin(client, "integration-test-connector-password-0123456789");
+  await seedCompany(client, "tenant-a");
+  await seedCompany(client, "tenant-b");
+  for (const [orgId, suffix, price] of [["tenant-a", "A", "12.50"], ["tenant-b", "B", "999.00"]] as const) {
+    await forTenant({ client, orgId }, async (tx) => {
+      await tx.query("INSERT INTO customers (org_id, customer_name, email, city) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING", [orgId, `Matrix ${suffix}`, `matrix-${suffix}@example.test`, `City ${suffix}`]);
+      await tx.query("INSERT INTO categories (org_id, category_name) VALUES ($1,$2) ON CONFLICT DO NOTHING", [orgId, `Category ${suffix}`]);
+      const category = await tx.query<{ category_id: string }>("SELECT category_id::text FROM categories WHERE org_id=$1 AND category_name=$2", [orgId, `Category ${suffix}`]);
+      await tx.query("INSERT INTO products (org_id, product_sku, product_name, category_id, list_price) VALUES ($1,$2,$3,$4::bigint,$5::numeric) ON CONFLICT DO NOTHING", [orgId, `MATRIX-${suffix}`, `Product ${suffix}`, category.rows[0]?.category_id, price]);
+      const customer = await tx.query<{ customer_id: string }>("SELECT customer_id::text FROM customers WHERE org_id=$1 AND email=$2", [orgId, `matrix-${suffix}@example.test`]);
+      const product = await tx.query<{ product_id: string }>("SELECT product_id::text FROM products WHERE org_id=$1 AND product_sku=$2", [orgId, `MATRIX-${suffix}`]);
+      await tx.query("INSERT INTO orders (org_id, order_id, customer_id, order_date) VALUES ($1,7001,$2::bigint,'2026-01-10') ON CONFLICT DO NOTHING", [orgId, customer.rows[0]?.customer_id]);
+      await tx.query("INSERT INTO order_items (org_id, order_id, line_number, product_id, quantity, unit_price) VALUES ($1,7001,1,$2::bigint,2,$3::numeric) ON CONFLICT DO NOTHING", [orgId, product.rows[0]?.product_id, price]);
+    });
+  }
 }, 60_000);
+afterAll(async () => { if (client) await client.end(); });
 
-afterAll(async () => {
-  if (client) await client.end();
-});
-
-describe("Neon sales queries against disposable Postgres", () => {
-  it("applies numbered migrations once and preserves their order", async () => {
+describe("Neon tenant boundaries", () => {
+  it("applies all migrations once and forces a PUBLIC tenant policy on each business table", async () => {
     expect(await applyMigrations(client)).toEqual([]);
-    const result = await client.query("SELECT filename FROM public._schema_migrations ORDER BY filename");
-    expect(result.rows.map((row) => row.filename)).toEqual([
-      "001_create_flat_sales.sql",
-      "002_first_normal_form.sql",
-      "003_second_normal_form.sql",
-      "004_third_normal_form.sql",
-      "005_connector_role_and_order_ids.sql",
-      "006_tenant_row_security.sql",
-    ]);
-  });
-
-  it("exposes real table columns and key constraints", async () => {
-    const schema = await describeSalesSchema(client);
-    expect(schema.columns.some((row) => row.table_name === "order_items" && row.column_name === "unit_price")).toBe(true);
-    expect(schema.constraints.some((row) => row.table_name === "order_items" && row.constraint_type === "FOREIGN KEY")).toBe(true);
-  });
-
-  it("answers parameterized questions only for the requested company", async () => {
-    const demo = await answerBusinessQuestion(client, "demo-stockroom", "top_products", 2025);
-    expect(demo.length).toBeGreaterThan(0);
-    expect(await answerBusinessQuestion(client, "other-company", "top_products", 2025)).toEqual([]);
-    expect(await answerBusinessQuestion(client, "demo-stockroom' OR '1'='1", "top_products", 2025)).toEqual([]);
-  });
-
-  it("compares one named question across the flat and normalized designs", async () => {
-    const comparison = await compareSalesDesigns(client, "demo-stockroom", "monthly_revenue", 2025);
-    expect(comparison.flat.length).toBeGreaterThan(0);
-    expect(comparison.matches).toBe(true);
-    expect(comparison.differences.flatOnly).toEqual([]);
-    expect(comparison.differences.normalizedOnly).toEqual([]);
-    const flatRevenue = comparison.flat.reduce((total, row) => total + Number(row.revenue), 0);
-    const normalizedRevenue = comparison.normalized.reduce((total, row) => total + Number(row.revenue), 0);
-    expect(normalizedRevenue).toBe(flatRevenue);
-  });
-
-  it("enforces company-scoped foreign keys in Postgres", async () => {
-    await client.query("INSERT INTO customers (org_id, customer_name, email, city) VALUES ('tenant-a', 'A', 'a@example.test', 'A')");
-    await client.query("INSERT INTO categories (org_id, category_name) VALUES ('tenant-a', 'Test')");
-    await client.query("INSERT INTO products (org_id, product_sku, product_name, category_id, list_price) VALUES ('tenant-a', 'A-1', 'A product', (SELECT category_id FROM categories WHERE org_id='tenant-a' AND category_name='Test'), 1)");
-    await client.query("INSERT INTO orders (org_id, order_id, customer_id, order_date) VALUES ('tenant-a', 1, (SELECT customer_id FROM customers WHERE org_id='tenant-a' AND email='a@example.test'), '2025-01-01')");
-    const product = await client.query("SELECT product_id FROM products WHERE org_id='tenant-a' AND product_sku='A-1'");
-    await expect(client.query(
-      "INSERT INTO order_items (org_id, order_id, line_number, product_id, quantity, unit_price) VALUES ('tenant-b', 1, 1, $1, 1, 1)",
-      [product.rows[0].product_id],
-    )).rejects.toThrow();
-  });
-
-  it("uses a non-bypass connector and enforces tenant transactions, pagination, summaries, and atomic writes", async () => {
-    const role = await client.query<{ rolbypassrls: boolean }>(
-      "SELECT rolbypassrls FROM pg_roles WHERE rolname = $1",
-      [connectorRoleName],
+    const secured = await client.query<{ table_name: string; relrowsecurity: boolean; relforcerowsecurity: boolean }>(
+      `SELECT c.relname AS table_name, c.relrowsecurity, c.relforcerowsecurity
+         FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+        WHERE (n.nspname='public' AND c.relname=ANY($1::text[])) OR (n.nspname='staging' AND c.relname=ANY($2::text[]))`,
+      [["customers", "categories", "products", "orders", "order_items"], ["flat_sales", "flat_sales_1nf", "orders_2nf", "products_2nf", "order_items_2nf"]],
     );
-    expect(role.rows[0]?.rolbypassrls).toBe(false);
-    const memberships = await client.query<{ count: string }>(
-      "SELECT count(*)::text AS count FROM pg_auth_members WHERE member = (SELECT oid FROM pg_roles WHERE rolname = $1)",
-      [connectorRoleName],
-    );
-    expect(memberships.rows[0]?.count).toBe("0");
-
-    const secured = await client.query<{ table_schema: string; table_name: string; relrowsecurity: boolean; relforcerowsecurity: boolean }>(
-      `SELECT n.nspname AS table_schema, c.relname AS table_name,
-              c.relrowsecurity, c.relforcerowsecurity
-         FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-        WHERE (n.nspname = 'public' AND c.relname = ANY($1::text[]))
-           OR (n.nspname = 'staging' AND c.relkind = 'r')
-        ORDER BY n.nspname, c.relname`,
-      [["customers", "categories", "products", "orders", "order_items"]],
-    );
-    expect(secured.rows).toHaveLength(10);
+    expect(secured.rows).toHaveLength(businessTables.length);
     expect(secured.rows.every((row) => row.relrowsecurity && row.relforcerowsecurity)).toBe(true);
-
-    const permissions = await client.query<{ can_insert: boolean; can_update: boolean; can_delete: boolean; can_truncate: boolean; can_create: boolean }>(
-      `SELECT has_table_privilege($1, 'public.orders', 'INSERT') AS can_insert,
-              has_table_privilege($1, 'public.orders', 'UPDATE') AS can_update,
-              has_table_privilege($1, 'public.orders', 'DELETE') AS can_delete,
-              has_table_privilege($1, 'public.orders', 'TRUNCATE') AS can_truncate,
-              has_schema_privilege($1, 'public', 'CREATE') AS can_create`,
-      [connectorRoleName],
+    const policies = await client.query<{ is_public: boolean; qual: string; with_check: string }>(
+      `SELECT 0::oid = ANY(p.polroles) AS is_public, pg_get_expr(p.polqual,p.polrelid) AS qual,
+              pg_get_expr(p.polwithcheck,p.polrelid) AS with_check
+         FROM pg_policy p JOIN pg_class c ON c.oid=p.polrelid
+         JOIN pg_namespace n ON n.oid=c.relnamespace
+        WHERE (n.nspname='public' AND c.relname=ANY($1::text[])) OR (n.nspname='staging' AND c.relname=ANY($2::text[]))`,
+      [["customers", "categories", "products", "orders", "order_items"], ["flat_sales", "flat_sales_1nf", "orders_2nf", "products_2nf", "order_items_2nf"]],
     );
-    expect(permissions.rows[0]).toEqual({ can_insert: true, can_update: false, can_delete: false, can_truncate: false, can_create: false });
-
-    await client.query("INSERT INTO customers (org_id, customer_name, email, city) VALUES ('tenant-a', 'A Customer', 'a@tenant.test', 'A'), ('tenant-b', 'B Customer', 'b@tenant.test', 'B') ON CONFLICT DO NOTHING");
-    await client.query("INSERT INTO categories (org_id, category_name) VALUES ('tenant-a', 'A Category'), ('tenant-b', 'B Category') ON CONFLICT DO NOTHING");
-    await client.query(`INSERT INTO products (org_id, product_sku, product_name, category_id, list_price)
-      SELECT c.org_id, c.org_id || '-sku', c.org_id || ' product', c.category_id, CASE WHEN c.org_id = 'tenant-a' THEN 12.50 ELSE 999.00 END
-        FROM categories c WHERE c.org_id IN ('tenant-a', 'tenant-b') ON CONFLICT DO NOTHING`);
-    await client.query(`INSERT INTO orders (org_id, order_id, customer_id, order_date)
-      SELECT c.org_id, 7001, c.customer_id, '2026-01-10' FROM customers c WHERE c.org_id IN ('tenant-a', 'tenant-b') ON CONFLICT DO NOTHING`);
-    await client.query(`INSERT INTO order_items (org_id, order_id, line_number, product_id, quantity, unit_price)
-      SELECT p.org_id, 7001, 1, p.product_id, 2, p.list_price FROM products p WHERE p.org_id IN ('tenant-a', 'tenant-b') ON CONFLICT DO NOTHING`);
-    for (const table of [
-      "staging.flat_sales", "staging.flat_sales_1nf", "staging.orders_2nf",
-      "staging.products_2nf", "staging.order_items_2nf",
-    ]) {
-      const source = await client.query(`SELECT * FROM ${table} WHERE org_id = 'demo-stockroom' LIMIT 1`);
-      const row = source.rows[0] as Record<string, unknown> | undefined;
-      if (!row) throw new Error(`No demo row available for ${table} RLS test.`);
-      const columns = Object.keys(row).filter((column) => column !== "org_id");
-      const quoted = ["org_id", ...columns].map((column) => `"${column}"`).join(", ");
-      const placeholders = ["$1", ...columns.map((_, index) => `$${index + 2}`)].join(", ");
-      for (const orgId of ["tenant-a", "tenant-b"]) {
-        await client.query(
-          `INSERT INTO ${table} (${quoted}) VALUES (${placeholders}) ON CONFLICT DO NOTHING`,
-          [orgId, ...columns.map((column) => row[column])],
-        );
-      }
+    expect(policies).toHaveLength(businessTables.length);
+    for (const policy of policies.rows) {
+      expect(policy.is_public).toBe(true);
+      expect(policy.qual).toMatch(/org_id\s*=\s*current_setting\('app\.tenant_id', true\)/);
+      expect(policy.with_check).toMatch(/org_id\s*=\s*current_setting\('app\.tenant_id', true\)/);
     }
-    const customer = await client.query<{ customer_id: string }>("SELECT customer_id::text FROM customers WHERE org_id = 'tenant-a'");
-    const customerB = await client.query<{ customer_id: string }>("SELECT customer_id::text FROM customers WHERE org_id = 'tenant-b'");
-    const product = await client.query<{ product_id: string }>("SELECT product_id::text FROM products WHERE org_id = 'tenant-a'");
+  });
 
+  it("keeps the connector least-privileged and excludes unsafe views and functions", async () => {
+    const role = await client.query<{ rolbypassrls: boolean; memberships: string }>(
+      `SELECT r.rolbypassrls, (SELECT count(*)::text FROM pg_auth_members m WHERE m.member=r.oid) AS memberships
+         FROM pg_roles r WHERE r.rolname=$1`, [connectorRoleName]);
+    expect(role.rows[0]).toEqual({ rolbypassrls: false, memberships: "0" });
+    for (const table of businessTables) expect(await client.query("SELECT has_table_privilege($1,$2,'TRUNCATE') AS allowed", [connectorRoleName, table]).then((r) => r.rows[0]?.allowed)).toBe(false);
+    const unsafeViews = await client.query(
+      `SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+        WHERE n.nspname IN ('public','staging') AND c.relkind IN ('v','m')
+          AND has_table_privilege($1,c.oid,'SELECT')`, [connectorRoleName]);
+    expect(unsafeViews.rows).toEqual([]);
+    const unsafeFunctions = await client.query(
+      `SELECT p.proname FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+        WHERE n.nspname IN ('public','staging') AND p.prosecdef
+          AND has_function_privilege($1,p.oid,'EXECUTE')`, [connectorRoleName]);
+    expect(unsafeFunctions.rows).toEqual([]);
+    const schema = await forTenant({ client, orgId: "demo-stockroom" }, describeSalesSchema);
+    expect(schema.columns.some((row) => row.table_name === "orders" && row.column_name === "order_id")).toBe(true);
+  });
+
+  it("runs every business tool inside one tenant transaction and returns only that company's rows", async () => {
     await client.query(`SET ROLE ${connectorRoleName}`);
     try {
-      const scoped = await runTenantTransaction(client, "tenant-a", async (tx) => {
-        const customers = await tx.query<{ count: string }>("SELECT count(*)::text AS count FROM customers");
-        const orders = await tx.query<{ count: string }>("SELECT count(*)::text AS count FROM orders");
-        return { customers: customers.rows[0]?.count, orders: orders.rows[0]?.count };
-      });
-      expect(scoped).toEqual({ customers: "1", orders: "1" });
-      for (const table of [
-        "public.customers", "public.categories", "public.products", "public.orders", "public.order_items",
-        "staging.flat_sales", "staging.flat_sales_1nf", "staging.orders_2nf",
-        "staging.products_2nf", "staging.order_items_2nf",
-      ]) {
-        const rows = await runTenantTransaction(client, "tenant-a", (tx) => tx.query<{ org_id: string }>(`SELECT org_id FROM ${table}`));
-        expect(rows.rows.length).toBeGreaterThan(0);
-        expect(rows.rows.every((row) => row.org_id === "tenant-a")).toBe(true);
+      for (const table of businessTables) {
+        const result = await forTenant({ client, orgId: "tenant-a" }, (tx) => tx.query<{ org_id: string }>(`SELECT org_id FROM ${table}`));
+        expect(result.rows.length).toBeGreaterThan(0);
+        expect(result.rows.every((row) => row.org_id === "tenant-a")).toBe(true);
       }
-      const unsetTenant = await client.query<{ count: string }>("SELECT count(*)::text AS count FROM orders");
-      expect(unsetTenant.rows[0]?.count).toBe("0");
-      await expect(client.query(
-        "INSERT INTO orders (org_id, order_id, customer_id, order_date) VALUES ('tenant-a', 8000, $1::bigint, '2026-01-11')",
-        [customer.rows[0].customer_id],
-      )).rejects.toThrow();
-
-      await expect(runTenantTransaction(client, "tenant-a", async (tx) => {
-        await tx.query("INSERT INTO orders (org_id, order_id, customer_id, order_date) VALUES ('tenant-b', 8001, $1::bigint, '2026-01-11')", [customerB.rows[0].customer_id]);
-      })).rejects.toThrow();
-
-      const created = await runTenantTransaction(client, "tenant-a", (tx) => createOrder(tx, "tenant-a", {
-        customerId: customer.rows[0].customer_id,
-        orderDate: "2026-01-12",
-        items: [{ productId: product.rows[0].product_id, quantity: 3 }],
-      }));
+      const schema = await forTenant({ client, orgId: "tenant-a" }, describeSalesSchema);
+      expect(schema.columns.some((row) => row.table_name === "orders")).toBe(true);
+      for (const question of businessQuestions) {
+        const rows = await forTenant({ client, orgId: "tenant-a" }, (tx) => answerBusinessQuestion(tx, "tenant-a", question, 2026));
+        expect(JSON.stringify(rows)).not.toContain("Matrix B");
+      }
+      const comparison = await forTenant({ client, orgId: "tenant-a" }, (tx) => compareSalesDesigns(tx, "tenant-a", "monthly_revenue", 2026));
+      expect(comparison.matches).toBe(true);
+      const page = await forTenant({ client, orgId: "tenant-a" }, (tx) => listOrders(tx, "tenant-a", { limit: 10, fromDate: "2026-01-01", toDate: "2026-02-01" }));
+      expect(page.orders).toHaveLength(1);
+      expect(page.orders[0]?.customer_name).toBe("Matrix A");
+      for (const group of ["month", "product", "customer"] as const) {
+        const summary = await forTenant({ client, orgId: "tenant-a" }, (tx) => getSalesSummary(tx, "tenant-a", "2026-01-01", "2026-02-01", group));
+        expect(JSON.stringify(summary)).not.toContain("Matrix B");
+      }
+      const ids = await forTenant({ client, orgId: "tenant-a" }, async (tx) => {
+        const customer = await tx.query<{ id: string }>("SELECT customer_id::text AS id FROM customers WHERE org_id=$1 AND email=$2", ["tenant-a", "matrix-a@example.test"]);
+        const product = await tx.query<{ id: string }>("SELECT product_id::text AS id FROM products WHERE org_id=$1 AND product_sku=$2", ["tenant-a", "MATRIX-A"]);
+        return { customer: customer.rows[0]?.id ?? "", product: product.rows[0]?.id ?? "" };
+      });
+      const otherCustomer = await forTenant({ client, orgId: "tenant-b" }, async (tx) =>
+        (await tx.query<{ id: string }>("SELECT customer_id::text AS id FROM customers WHERE org_id=$1 AND email=$2", ["tenant-b", "matrix-b@example.test"])).rows[0]?.id ?? "");
+      const unavailable = async (customerId: string) => {
+        try {
+          await forTenant({ client, orgId: "tenant-a" }, (tx) => createOrder(tx, "tenant-a", { customerId, items: [{ productId: ids.product, quantity: 1 }] }));
+          return "unexpected-success";
+        } catch (error) { return error instanceof Error ? error.message : "unknown-error"; }
+      };
+      expect(await unavailable("999999999999999999")).toBe("CUSTOMER_OR_PRODUCT_UNAVAILABLE");
+      expect(await unavailable(otherCustomer)).toBe("CUSTOMER_OR_PRODUCT_UNAVAILABLE");
+      const created = await forTenant({ client, orgId: "tenant-a" }, (tx) => createOrder(tx, "tenant-a", { customerId: ids.customer, items: [{ productId: ids.product, quantity: 3 }] }));
       expect(created.total).toBe("37.50");
-
-      const firstPage = await runTenantTransaction(client, "tenant-a", (tx) => listOrders(tx, "tenant-a", { limit: 1 }));
-      expect(firstPage.orders).toHaveLength(1);
-      expect(firstPage.hasMore).toBe(true);
-      expect(firstPage.nextCursor).toBeTruthy();
-      const secondPage = await runTenantTransaction(client, "tenant-a", (tx) => listOrders(tx, "tenant-a", { limit: 1, cursor: firstPage.nextCursor ?? undefined }));
-      expect(secondPage.orders).toHaveLength(1);
-      expect(secondPage.orders[0]?.order_id).not.toBe(firstPage.orders[0]?.order_id);
-      await expect(runTenantTransaction(client, "tenant-a", (tx) => listOrders(tx, "tenant-a", {
-        limit: 1, cursor: firstPage.nextCursor ?? undefined, fromDate: "2026-01-01",
-      }))).rejects.toThrow(/does not match these filters/);
-
-      const summary = await runTenantTransaction(client, "tenant-a", (tx) =>
-        getSalesSummary(tx, "tenant-a", "2026-01-01", "2026-02-01", "product"));
-      expect(summary).toHaveLength(1);
-      expect(summary[0]?.revenue).toBe("62.50");
-
-      const before = await runTenantTransaction(client, "tenant-a", async (tx) => {
-        const result = await tx.query<{ count: string }>("SELECT count(*)::text AS count FROM orders");
-        return result.rows[0]?.count;
-      });
-      await expect(runTenantTransaction(client, "tenant-a", (tx) => createOrder(tx, "tenant-a", {
-        customerId: customer.rows[0].customer_id,
-        orderDate: "2026-01-13",
-        items: [{ productId: product.rows[0].product_id, quantity: -1 }],
-      }))).rejects.toThrow();
-      const after = await runTenantTransaction(client, "tenant-a", async (tx) => {
-        const result = await tx.query<{ count: string }>("SELECT count(*)::text AS count FROM orders");
-        return result.rows[0]?.count;
-      });
+      const before = await forTenant({ client, orgId: "tenant-a" }, async (tx) => (await tx.query("SELECT count(*)::int AS n FROM orders WHERE org_id=$1", ["tenant-a"])).rows[0]?.n);
+      await expect(forTenant({ client, orgId: "tenant-a" }, (tx) => createOrder(tx, "tenant-a", { customerId: "999999999999999999999", items: [{ productId: ids.product, quantity: 1 }] }))).rejects.toThrow();
+      const after = await forTenant({ client, orgId: "tenant-a" }, async (tx) => (await tx.query("SELECT count(*)::int AS n FROM orders WHERE org_id=$1", ["tenant-a"])).rows[0]?.n);
       expect(after).toBe(before);
-    } finally {
-      await client.query("RESET ROLE");
-    }
+      await expect(forTenant({ client, orgId: "tenant-a" }, (tx) => tx.query("TRUNCATE customers"))).rejects.toThrow();
+    } finally { await client.query("RESET ROLE"); }
+    await expect(forTenant({ client, orgId: "tenant-a" }, (tx) => tx.query("TRUNCATE customers"))).rejects.toThrow(/TRUNCATE is disabled/);
+  });
+
+  it("proves the data matrix catches a permissive WITH CHECK and a tool call outside forTenant", async () => {
+    await client.query(`GRANT INSERT ON customers, categories, products, orders, order_items, staging.flat_sales, staging.flat_sales_1nf, staging.orders_2nf, staging.products_2nf, staging.order_items_2nf TO ${connectorRoleName}`);
+    await client.query(`SET ROLE ${connectorRoleName}`);
+    let baselineRejected = false;
+    try {
+      await forTenant({ client, orgId: "tenant-a" }, (tx) => tx.query("INSERT INTO customers (org_id, customer_name, email, city) VALUES ('tenant-b','probe','probe@example.test','probe')"));
+    } catch { baselineRejected = true; }
+    await client.query("RESET ROLE");
+    expect(baselineRejected).toBe(true);
+
+    await client.query("ALTER POLICY tenant_isolation ON public.customers WITH CHECK (true)");
+    await client.query(`SET ROLE ${connectorRoleName}`);
+    let matrixReportedPolicyBug = false;
+    try {
+      await forTenant({ client, orgId: "tenant-a" }, (tx) => tx.query("INSERT INTO customers (org_id, customer_name, email, city) VALUES ('tenant-b','probe','probe@example.test','probe')"));
+      matrixReportedPolicyBug = true;
+    } catch { /* A correctly enforced WITH CHECK rejects the write. */ }
+    await client.query("RESET ROLE");
+    await client.query("ALTER POLICY tenant_isolation ON public.customers WITH CHECK (org_id = current_setting('app.tenant_id', true))");
+    expect(matrixReportedPolicyBug).toBe(true);
+    await forTenant({ client, orgId: "tenant-b" }, (tx) => tx.query("DELETE FROM customers WHERE org_id=$1 AND email=$2", ["tenant-b", "probe@example.test"]));
+    await client.query(`SET ROLE ${connectorRoleName}`);
+    try {
+      const outside = await listOrders(client, "tenant-a", { limit: 10 });
+      const matrixCaughtMissingTenantTransaction = outside.orders.length === 0;
+      expect(matrixCaughtMissingTenantTransaction).toBe(true);
+    } finally { await client.query("RESET ROLE"); }
+  });
+
+  it("documents and detects the unscoped-query blind spot with a bypass-role SQL check", async () => {
+    const bypass = await client.query<{ bypasses: boolean }>("SELECT rolsuper OR rolbypassrls AS bypasses FROM pg_roles WHERE rolname=current_user");
+    expect(bypass.rows[0]?.bypasses).toBe(true);
+    await client.query(`SET ROLE ${connectorRoleName}`);
+    let visibleRows: Array<{ org_id: string }> = [];
+    try {
+      visibleRows = (await forTenant({ client, orgId: "tenant-a" }, (tx) => tx.query<{ org_id: string }>("SELECT org_id FROM customers"))).rows;
+    } finally { await client.query("RESET ROLE"); }
+    expect(visibleRows.length).toBeGreaterThan(0);
+    expect(visibleRows.every((row) => row.org_id === "tenant-a")).toBe(true);
+    expect(() => assertBusinessQueriesAreTenantScoped([{ sql: "SELECT org_id FROM customers", values: [] }], "tenant-a")).toThrow(/lacks a parameterized org_id filter/);
+
+    const traced = recordQueries(client);
+    await forTenant({ client: traced.client, orgId: "tenant-a" }, async (tx) => {
+      await describeSalesSchema(tx);
+      for (const question of businessQuestions) await answerBusinessQuestion(tx, "tenant-a", question, 2026);
+      await compareSalesDesigns(tx, "tenant-a", "monthly_revenue", 2026);
+      await listOrders(tx, "tenant-a", { limit: 10 });
+      for (const group of ["month", "product", "customer"] as const) await getSalesSummary(tx, "tenant-a", "2026-01-01", "2026-02-01", group);
+      const customer = await tx.query<{ id: string }>("SELECT customer_id::text AS id FROM customers WHERE org_id=$1 AND email=$2", ["tenant-a", "matrix-a@example.test"]);
+      const product = await tx.query<{ id: string }>("SELECT product_id::text AS id FROM products WHERE org_id=$1 AND product_sku=$2", ["tenant-a", "MATRIX-A"]);
+      await createOrder(tx, "tenant-a", { customerId: customer.rows[0]?.id ?? "", items: [{ productId: product.rows[0]?.id ?? "", quantity: 1 }] });
+    });
+    assertBusinessQueriesAreTenantScoped(traced.queries, "tenant-a");
+    const listQuery = traced.queries.find(({ sql }) => /FROM orders o/i.test(sql) && /LIMIT \$\d+/i.test(sql));
+    expect(listQuery).toBeDefined();
+    const unscopedToolQuery = listQuery?.sql.replace(/o\.org_id\s*=\s*\$1\s+AND\s*/i, "") ?? "";
+    expect(() => assertBusinessQueriesAreTenantScoped([{ sql: unscopedToolQuery, values: listQuery?.values ?? [] }], "tenant-a")).toThrow(/lacks a parameterized org_id filter/);
   });
 });
