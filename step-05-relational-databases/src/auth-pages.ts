@@ -7,16 +7,20 @@ const pageHeaders = {
 };
 
 const styles = `
-  body{font:16px system-ui,sans-serif;max-width:30rem;margin:4rem auto;padding:0 1rem;color:#17211b;background:#f7f8f5}
-  main{background:white;border:1px solid #dce3dc;border-radius:12px;padding:2rem}
-  h1{font-size:1.5rem;margin-top:0} p{line-height:1.5;color:#45534a}
+  body{font:16px/1.5 system-ui,sans-serif;max-width:38rem;margin:clamp(1.5rem,8vh,5rem) auto;padding:0 1rem;color:#17211b;background:#f7f8f5}
+  main{background:white;border:1px solid #dce3dc;border-radius:16px;padding:clamp(1.25rem,5vw,2.25rem);box-shadow:0 10px 35px #17211b0d}
+  h1{font-size:1.6rem;line-height:1.2;margin-top:0}h2{font-size:1.1rem;margin:1.5rem 0 .4rem}p{line-height:1.5;color:#45534a}
   label{display:block;margin:.9rem 0 .3rem;font-weight:600}
   input,select,textarea,button{box-sizing:border-box;width:100%;padding:.75rem;border:1px solid #aab7ac;border-radius:7px;font:inherit}
   button{margin-top:1rem;background:#176b45;color:white;border:0;font-weight:700;cursor:pointer}
-  button.secondary{background:#edf3ee;color:#173d2b} .error{color:#9c2525;min-height:1.5em}
-  .hint{color:#45534a;font-size:.9rem;margin:.4rem 0}
-  ul{padding-left:1.2rem} .company{margin:.6rem 0}
-  pre{white-space:pre-wrap;word-break:break-all;background:#f2f4f1;padding:.75rem;border-radius:7px;font-size:.85rem}
+  button:hover{background:#125739}button:focus-visible,input:focus-visible{outline:3px solid #4b91d1;outline-offset:2px}
+  button:disabled{opacity:.65;cursor:wait}
+  button.secondary{background:#edf3ee;color:#173d2b;border:1px solid #cbd9ce}button.secondary:hover{background:#e2ece4}
+  .error{color:#9c2525;min-height:1.5em}.hint{color:#45534a;font-size:.9rem;margin:.4rem 0}
+  .company-list{display:grid;gap:.65rem;margin:1rem 0}.company{margin:0;text-align:left;background:#fff;color:#173d2b;border:1px solid #cbd9ce}
+  .company:hover{background:#f1f7f2;border-color:#176b45}.company-id{display:block;margin-top:.2rem;color:#59675e;font-size:.82rem;font-weight:400}
+  .status{padding:1rem;background:#f1f7f2;border-radius:8px;overflow-wrap:anywhere}.status code{font-size:.85rem}
+  [hidden]{display:none!important}
 `;
 
 function html(title: string, body: string, script: string): Response {
@@ -96,14 +100,57 @@ export function consentPage(): Response {
 }
 
 export function selectCompanyPage(): Response {
-  const body = `<p>Choose the company whose sales data this connector may access.</p><div id="companies">Loading your companies…</div>`;
+  const body = `<p>Choose the company this MCP connection should use. You can only access sales data for a company where you are a member.</p>
+    <div id="companies" class="company-list" aria-live="polite">Loading your companies…</div>
+    <button class="secondary" id="show-create" type="button" hidden>Create another company</button>
+    <form id="create-company" hidden><h2>Create a company</h2>
+      <label for="company-name">Company name</label><input id="company-name" name="name" maxlength="120" autocomplete="organization" required>
+      <button id="company-submit">Create company</button>
+    </form>
+    <section class="status" id="company-result" role="status" aria-live="polite" hidden>
+      <p>Company created. Company ID:</p><p><code id="company-id"></code></p>
+      <p>This company starts with no sales data. For this bootcamp, copy the ID and run the local demo seed command below. Never seed demo rows into a real client's database.</p>
+      <p><code id="seed-command"></code></p>
+    </section>
+    <button class="secondary" id="retry" type="button" hidden>Try loading companies again</button>
+    <button id="continue" hidden>Continue to Claude or ChatGPT</button>`;
   const script = sharedScript + `
-    async function load(){try{const response=await fetch("/api/auth/organization/list",{credentials:"same-origin"});const items=await response.json();
-      if(!response.ok)throw new Error(items.message||"Could not load companies");
-      const root=document.querySelector("#companies");root.replaceChildren();
-      if(!Array.isArray(items)||items.length===0)throw new Error("Your account has no company membership.");
-      for(const item of items){const button=document.createElement("button");button.className="company";button.textContent=item.name;button.addEventListener("click",async()=>{try{await call("organization/set-active",{organizationId:item.id});go(await call("oauth2/continue",{postLogin:true}))}catch(error){fail(error)}});root.append(button)}
-    }catch(error){fail(error)}}load();
+    const form=document.querySelector("#create-company");
+    const createButton=document.querySelector("#show-create");
+    const companyList=document.querySelector("#companies");
+    async function continueWithCompany(companyId){
+      const buttons=[...companyList.querySelectorAll("button")];buttons.forEach(button=>button.disabled=true);
+      try{await call("organization/set-active",{organizationId:companyId});go(await call("oauth2/continue",{postLogin:true}))}
+      catch(error){buttons.forEach(button=>button.disabled=false);fail(error)}
+    }
+    async function load(){document.querySelector("#retry").hidden=true;try{
+      const response=await fetch("/api/auth/organization/list",{credentials:"same-origin"});const items=await response.json();
+      if(!response.ok)throw new Error(items.message||"Could not load your companies.");
+      companyList.replaceChildren();
+      if(!Array.isArray(items))throw new Error("Could not read your company memberships.");
+      if(items.length===0){companyList.textContent="No company is linked to this account yet.";form.hidden=false;return}
+      for(const item of items){
+        const button=document.createElement("button");button.className="company";button.type="button";
+        const name=document.createElement("span");name.textContent=item.name;
+        const id=document.createElement("span");id.className="company-id";id.textContent="Company ID: "+item.id;
+        button.append(name,id);button.addEventListener("click",()=>continueWithCompany(item.id));companyList.append(button);
+      }
+      createButton.hidden=false;
+    }catch(error){fail(error);document.querySelector("#retry").hidden=false}}
+    createButton.addEventListener("click",()=>{form.hidden=false;createButton.hidden=true;document.querySelector("#company-name").focus()});
+    form.addEventListener("submit",async event=>{event.preventDefault();try{
+      const submit=document.querySelector("#company-submit");const value=new FormData(form).get("name");if(typeof value!=="string")throw new Error("Enter a company name.");const name=value.trim();if(!name)throw new Error("Enter a company name.");
+      submit.disabled=true;submit.textContent="Creating…";
+      const base=name.toLowerCase().normalize("NFKD").replace(/[\\u0300-\\u036f]/g,"").replace(/[^a-z0-9]+/g,"-").replace(/^-|-$/g,"")||"company";
+      const company=await call("organization/create",{name,slug:base+"-"+crypto.randomUUID().slice(0,8),keepCurrentActiveOrganization:false});
+      if(typeof company.id!=="string")throw new Error("The company was created, but its ID was not returned.");
+      await call("organization/set-active",{organizationId:company.id});
+      const result=document.querySelector("#company-result");document.querySelector("#company-id").textContent=company.id;document.querySelector("#seed-command").textContent="npm run db:seed -- "+company.id;result.hidden=false;
+      form.hidden=true;createButton.hidden=true;document.querySelector("#continue").hidden=false;
+    }catch(error){fail(error)}finally{const submit=document.querySelector("#company-submit");submit.disabled=false;submit.textContent="Create company"}});
+    document.querySelector("#continue").addEventListener("click",async()=>{try{go(await call("oauth2/continue",{postLogin:true}))}catch(error){fail(error)}});
+    document.querySelector("#retry").addEventListener("click",()=>{document.querySelector("#error").textContent="";load()});
+    load();
   `;
   return html("Choose a company", body, script);
 }

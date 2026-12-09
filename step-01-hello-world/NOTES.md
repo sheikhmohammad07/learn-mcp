@@ -1,5 +1,7 @@
 # Step 01 notes
 
+Live MCP URL: https://learn-mcp-step-01.sheikhmohammad.workers.dev/mcp
+
 Run these commands from this folder:
 
 ```sh

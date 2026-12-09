@@ -73,9 +73,10 @@ export function createAuth(settings: AuthSettings) {
     throw new Error("BETTER_AUTH_URL must be an HTTPS origin (HTTP is allowed only for loopback development).");
   }
   const origin = authUrl.origin;
-  // Better Auth publishes the origin as the OAuth issuer; its endpoints live
-  // below basePath, but JWT `iss` and discovery metadata use the origin.
-  const issuer = origin;
+  // Better Auth publishes the auth route as its OAuth issuer because the
+  // provider is mounted at basePath. The OAuth access token's `iss` must match
+  // this path-based issuer when requireMcpAuth validates it.
+  const issuer = new URL("/api/auth", origin).toString();
   const resource = new URL("/mcp", origin).toString();
   const database = settings.AUTH_DB;
   const getDatabase = (): D1Database => {
@@ -90,7 +91,7 @@ export function createAuth(settings: AuthSettings) {
 
   const auth = betterAuth({
   appName: "Stockroom",
-  baseURL: issuer,
+  baseURL: origin,
   basePath: "/api/auth",
   secret: settings.BETTER_AUTH_SECRET,
   ...(database ? { database } : {}),
