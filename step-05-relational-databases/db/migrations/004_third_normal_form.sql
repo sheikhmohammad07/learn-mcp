@@ -43,6 +43,8 @@ CREATE TABLE order_items (
   line_number integer NOT NULL,
   product_id bigint NOT NULL,
   quantity integer NOT NULL CHECK (quantity > 0),
+  -- Snapshot the agreed sale price; later catalog price changes must not
+  -- rewrite historical revenue.
   unit_price numeric(10,2) NOT NULL CHECK (unit_price >= 0),
   PRIMARY KEY (org_id, order_id, line_number),
   FOREIGN KEY (org_id, order_id) REFERENCES orders (org_id, order_id),
@@ -50,30 +52,32 @@ CREATE TABLE order_items (
 );
 
 INSERT INTO customers (org_id, customer_name, email, city)
-SELECT DISTINCT ON (org_id, customer_email) org_id, customer_name, customer_email, city
-  FROM staging.flat_sales ORDER BY org_id, customer_email, order_date DESC;
+SELECT DISTINCT ON (org_id, customer_email)
+       org_id, customer_name, customer_email, city
+  FROM staging.orders_2nf
+ ORDER BY org_id, customer_email, order_date DESC, order_id DESC;
 
 INSERT INTO categories (org_id, category_name)
-SELECT DISTINCT org_id, category_name FROM staging.flat_sales;
+SELECT DISTINCT org_id, category_name
+  FROM staging.products_2nf;
 
 INSERT INTO products (org_id, product_sku, product_name, category_id, list_price)
-SELECT DISTINCT ON (f.org_id, f.product_sku)
-       f.org_id, f.product_sku, f.product_name, c.category_id, f.list_price
-  FROM staging.flat_sales f
-  JOIN categories c ON c.org_id = f.org_id AND c.category_name = f.category_name
- ORDER BY f.org_id, f.product_sku, f.order_date DESC;
+SELECT p.org_id, p.product_sku, p.product_name, c.category_id, p.list_price
+  FROM staging.products_2nf AS p
+  JOIN categories AS c
+    ON c.org_id = p.org_id AND c.category_name = p.category_name;
 
 INSERT INTO orders (org_id, order_id, customer_id, order_date)
-SELECT DISTINCT ON (f.org_id, f.order_id)
-       f.org_id, f.order_id, c.customer_id, f.order_date
-  FROM staging.flat_sales f
-  JOIN customers c ON c.org_id = f.org_id AND c.email = f.customer_email
- ORDER BY f.org_id, f.order_id, f.line_number;
+SELECT o.org_id, o.order_id, c.customer_id, o.order_date
+  FROM staging.orders_2nf AS o
+  JOIN customers AS c
+    ON c.org_id = o.org_id AND c.email = o.customer_email;
 
 INSERT INTO order_items (org_id, order_id, line_number, product_id, quantity, unit_price)
-SELECT f.org_id, f.order_id, f.line_number, p.product_id, f.quantity, f.unit_price
-  FROM staging.flat_sales f
-  JOIN products p ON p.org_id = f.org_id AND p.product_sku = f.product_sku;
+SELECT i.org_id, i.order_id, i.line_number, p.product_id, i.quantity, i.unit_price
+  FROM staging.order_items_2nf AS i
+  JOIN products AS p
+    ON p.org_id = i.org_id AND p.product_sku = i.product_sku;
 
 CREATE INDEX orders_org_date_idx ON orders (org_id, order_date);
 CREATE INDEX order_items_org_product_idx ON order_items (org_id, product_id);

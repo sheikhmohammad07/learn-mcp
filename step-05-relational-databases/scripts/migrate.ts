@@ -6,15 +6,21 @@ import { requireSetting } from "./database-config";
 
 const migrationsDirectory = new URL("../db/migrations/", import.meta.url);
 
-export async function applyMigrations(client: Client): Promise<string[]> {
+export async function applyMigrations(client: Client, through?: string): Promise<string[]> {
   await client.query("CREATE TABLE IF NOT EXISTS public._schema_migrations (filename text PRIMARY KEY, checksum text NOT NULL, applied_at timestamptz NOT NULL DEFAULT now())");
   await client.query("SELECT pg_advisory_lock(524005)");
   const appliedNow: string[] = [];
 
   try {
-    const files = (await readdir(migrationsDirectory))
+    const availableFiles = (await readdir(migrationsDirectory))
       .filter((filename) => /^\d{3}_[a-z0-9_]+\.sql$/.test(filename))
       .sort();
+
+    const targetIndex = through ? availableFiles.indexOf(through) : availableFiles.length - 1;
+    if (through && targetIndex === -1) {
+      throw new Error(`${through} is not a numbered migration in db/migrations.`);
+    }
+    const files = availableFiles.slice(0, targetIndex + 1);
 
     for (const filename of files) {
       const sql = await readFile(new URL(filename, migrationsDirectory), "utf8");
@@ -52,12 +58,17 @@ export async function applyMigrations(client: Client): Promise<string[]> {
 }
 
 async function main() {
+  const targetFlag = process.argv.indexOf("--to");
+  const through = targetFlag >= 0 ? process.argv[targetFlag + 1] : undefined;
+  if (targetFlag >= 0 && !through) {
+    throw new Error("Pass the migration filename after --to, for example --to 002_first_normal_form.sql.");
+  }
   const connectionString = await requireSetting("DATABASE_URL");
   const client = new Client({ connectionString });
   client.on("error", (error: Error) => console.error("Migration database connection error:", error.message));
   await client.connect();
   try {
-    const migrations = await applyMigrations(client);
+    const migrations = await applyMigrations(client, through);
     console.log(migrations.length ? `Applied: ${migrations.join(", ")}` : "Database is already up to date.");
   } finally {
     await client.end();
