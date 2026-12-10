@@ -1,5 +1,7 @@
 # Step 06 implementation notes
 
+**Live `/mcp` URL:** `https://learn-mcp-step-06.sheikhmohammad.workers.dev/mcp`
+
 ## Tenant boundaries
 
 The business tables in `public` and `staging` all have row-level security enabled and forced. Each table has one policy for `PUBLIC`, so it applies to every role, including the owner, with the lesson 19.8/19.9 predicates:
