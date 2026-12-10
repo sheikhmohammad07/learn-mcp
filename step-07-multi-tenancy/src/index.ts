@@ -441,7 +441,7 @@ function createServer(tenant: TenantContext): McpServer {
   return server;
 }
 
-function makeMcpHandler(tenant: TenantContext): StatelessMcpHandler {
+export function makeMcpHandler(tenant: TenantContext): StatelessMcpHandler {
   let requestHandler: StatelessMcpHandler;
   requestHandler = createMcpHandler(() => createServer(tenant), {
     route: "/mcp",
