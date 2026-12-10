@@ -1,9 +1,9 @@
 import { env } from "cloudflare:workers";
-import { createMcpHandler, getMcpAuthContext, type StatelessMcpHandler } from "agents/mcp/server";
+import { createMcpHandler, type StatelessMcpHandler } from "agents/mcp/server";
 import { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { requireMcpAuth } from "@better-auth/mcp";
-import { auth, findMembership, issuer, resource } from "./auth";
+import { auth, issuer, resource } from "./auth";
 import { handleMcpCors } from "./mcp-cors";
 import { consentPage, selectCompanyPage, signInPage, ssoPage } from "./auth-pages";
 import {
@@ -11,19 +11,13 @@ import {
   registerSSOProviderResponse,
   type SSORegistrationDeps,
 } from "./sso-registration";
-import { listCompanyMembers, type TenantContext } from "./tenant-security";
+import { listCompanyMembers } from "./tenant-security";
+import { resolveTenantContext, type TenantContext } from "./tenant";
+import { toolInputSchemas } from "./tool-input-schemas";
 import { forTenant } from "./tenant-db";
-import { answerBusinessQuestion, businessQuestions, compareSalesDesigns, createOrder, createOrderInputSchema, describeSalesSchema, getSalesSummary, listOrders } from "./sales";
+import { answerBusinessQuestion, businessQuestions, compareSalesDesigns, createOrder, describeSalesSchema, getSalesSummary, listOrders } from "./sales";
 
 const rowSchema = z.record(z.string(), z.unknown());
-
-function currentTenant(): TenantContext {
-  const props = getMcpAuthContext()?.props;
-  if (!props || typeof props.userId !== "string" || typeof props.orgId !== "string" || typeof props.role !== "string") {
-    throw new Error("Authenticated company context is missing.");
-  }
-  return { userId: props.userId, orgId: props.orgId, role: props.role };
-}
 
 function errorResult(message: string) {
   return { isError: true, content: [{ type: "text" as const, text: message }] };
@@ -67,7 +61,7 @@ async function databaseErrorResult(error: unknown) {
   return errorResult("The sales database could not complete this request. Check the database connection and try again.");
 }
 
-function createServer(): McpServer {
+function createServer(tenant: TenantContext): McpServer {
   const server = new McpServer(
     { name: "stockroom-step-07", version: "1.0.0" },
     { capabilities: {} },
@@ -78,13 +72,12 @@ function createServer(): McpServer {
     {
       title: "Describe the sales schema",
       description: "Show the shared sales tables, columns, and key constraints used by the signed-in company's sales data. Use this to explain the schema; it returns metadata only, never business rows.",
-      inputSchema: z.object({}).strict(),
+      inputSchema: toolInputSchemas.describe_schema,
       outputSchema: z.object({ columns: z.array(rowSchema), constraints: z.array(rowSchema) }),
       annotations: { title: "Describe sales schema", readOnlyHint: true, destructiveHint: false },
     },
     async () => {
       try {
-        const tenant = currentTenant();
         const schema = await forTenant({ ...tenant, connectionString: env.HYPERDRIVE.connectionString }, describeSalesSchema);
         return {
           content: [{ type: "text", text: formatSchema(schema) }],
@@ -101,16 +94,12 @@ function createServer(): McpServer {
     {
       title: "Answer a sales question",
       description: "Answer one named sales question using a reviewed, parameterized query for the signed-in company. Choose a question from the list; arbitrary SQL is never accepted.",
-      inputSchema: z.object({
-        question: z.enum(businessQuestions).describe("The sales metric or ranking to calculate"),
-        year: z.number().int().min(2000).max(2100).default(2025).describe("Calendar year to query; defaults to 2025, which contains the sample sales"),
-      }).strict(),
+      inputSchema: toolInputSchemas.answer_business_question,
       outputSchema: z.object({ rows: z.array(rowSchema) }),
       annotations: { title: "Answer business question", readOnlyHint: true, destructiveHint: false },
     },
     async ({ question, year }) => {
       try {
-        const tenant = currentTenant();
         const rows = await forTenant({ ...tenant, connectionString: env.HYPERDRIVE.connectionString }, (client) => answerBusinessQuestion(client, tenant.orgId, question, year));
         return {
           content: [{ type: "text", text: `${question} for ${year} (${rows.length} row${rows.length === 1 ? "" : "s"}):\n${formatRows(rows)}` }],
@@ -127,10 +116,7 @@ function createServer(): McpServer {
     {
       title: "Compare flat and normalized sales",
       description: "Run one named sales question against the original flat import and the normalized tables for the signed-in company and a calendar year. Use this to check whether normalization preserved the answer; inspect the returned differences and anomalies when the two results disagree. Arbitrary SQL is never accepted.",
-      inputSchema: z.object({
-        question: z.enum(businessQuestions).describe("The single named sales question to run against both designs"),
-        year: z.number().int().min(2000).max(2100).default(2025).describe("Calendar year to compare; defaults to 2025"),
-      }).strict(),
+      inputSchema: toolInputSchemas.compare_designs,
       outputSchema: z.object({
         question: z.enum(businessQuestions),
         flat: z.array(rowSchema),
@@ -143,7 +129,6 @@ function createServer(): McpServer {
     },
     async ({ question, year }) => {
       try {
-        const tenant = currentTenant();
         const comparison = await forTenant({ ...tenant, connectionString: env.HYPERDRIVE.connectionString }, (client) => compareSalesDesigns(client, tenant.orgId, question, year));
         return {
           content: [{ type: "text", text: `${question} comparison for ${year}:\n${JSON.stringify(comparison, null, 2)}` }],
@@ -160,16 +145,7 @@ function createServer(): McpServer {
     {
       title: "List company orders",
       description: "List this company's orders with optional half-open date range, customer, and product filters. Results use stable cursor pagination; continue with nextCursor until hasMore is false.",
-      inputSchema: z.object({
-        fromDate: z.iso.date().optional().describe("Include orders on or after this date"),
-        toDate: z.iso.date().optional().describe("Exclude orders on or after this date"),
-        customerId: z.string().regex(/^\d+$/).max(20).optional(),
-        productId: z.string().regex(/^\d+$/).max(20).optional(),
-        pageSize: z.number().int().min(1).max(100).default(25),
-        cursor: z.string().min(1).max(512).optional(),
-      }).strict().refine((value) => !value.fromDate || !value.toDate || value.fromDate < value.toDate, {
-        message: "toDate must be later than fromDate.", path: ["toDate"],
-      }),
+      inputSchema: toolInputSchemas.list_orders,
       outputSchema: z.object({
         orders: z.array(rowSchema),
         hasMore: z.boolean(),
@@ -180,7 +156,6 @@ function createServer(): McpServer {
     },
     async ({ fromDate, toDate, customerId, productId, pageSize, cursor }) => {
       try {
-        const tenant = currentTenant();
         const result = await forTenant({ ...tenant, connectionString: env.HYPERDRIVE.connectionString }, (client) => listOrders(client, tenant.orgId, {
           fromDate, toDate, customerId, productId, limit: pageSize, cursor,
         }));
@@ -199,19 +174,12 @@ function createServer(): McpServer {
     {
       title: "Summarize company sales",
       description: "Summarize this company's sales over a date range by month, product, or customer. The end date is exclusive; monthly totals reuse the monthly-revenue query, and each grouping is capped at 100 rows.",
-      inputSchema: z.object({
-        fromDate: z.iso.date(),
-        toDate: z.iso.date(),
-        groupBy: z.enum(["month", "product", "customer"]),
-      }).strict().refine((value) => value.fromDate < value.toDate, {
-        message: "toDate must be later than fromDate.", path: ["toDate"],
-      }),
+      inputSchema: toolInputSchemas.get_sales_summary,
       outputSchema: z.object({ rows: z.array(rowSchema) }),
       annotations: { title: "Summarize company sales", readOnlyHint: true, destructiveHint: false },
     },
     async ({ fromDate, toDate, groupBy }) => {
       try {
-        const tenant = currentTenant();
         const rows = await forTenant({ ...tenant, connectionString: env.HYPERDRIVE.connectionString }, (client) =>
           getSalesSummary(client, tenant.orgId, fromDate, toDate, groupBy));
         return {
@@ -229,13 +197,12 @@ function createServer(): McpServer {
     {
       title: "Create a company order",
       description: "Create an order for a customer in the signed-in company. Product prices are read from the current catalog and copied to the order lines. The order and all lines commit together or not at all.",
-      inputSchema: createOrderInputSchema,
+      inputSchema: toolInputSchemas.create_order,
       outputSchema: z.object({ orderId: z.string(), orderDate: z.string(), lineCount: z.number().int(), total: z.string() }),
       annotations: { title: "Create a company order", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     },
     async ({ customerId, orderDate, items }) => {
       try {
-        const tenant = currentTenant();
         const input = { customerId, orderDate: orderDate ?? new Date().toISOString().slice(0, 10), items };
         const result = await forTenant({ ...tenant, connectionString: env.HYPERDRIVE.connectionString }, (client) => createOrder(client, tenant.orgId, input));
         return {
@@ -253,12 +220,11 @@ function createServer(): McpServer {
     {
       title: "List company members",
       description: "List members of the signed-in company from the auth database. Available only to company admins.",
-      inputSchema: z.object({ limit: z.number().int().min(1).max(100).default(50) }).strict(),
+      inputSchema: toolInputSchemas.list_company_members,
       outputSchema: z.object({ members: z.array(z.object({ userId: z.string(), name: z.string(), email: z.string(), role: z.string() })) }),
       annotations: { title: "List company members", readOnlyHint: true, destructiveHint: false },
     },
     async ({ limit }) => {
-      const tenant = currentTenant();
       if (tenant.role !== "admin") {
         return errorResult("Forbidden: only a company admin may list company members.");
       }
@@ -274,14 +240,14 @@ function createServer(): McpServer {
   return server;
 }
 
-function makeMcpHandler(tenant?: TenantContext): StatelessMcpHandler {
+function makeMcpHandler(tenant: TenantContext): StatelessMcpHandler {
   let requestHandler: StatelessMcpHandler;
-  requestHandler = createMcpHandler(() => createServer(), {
+  requestHandler = createMcpHandler(() => createServer(tenant), {
     route: "/mcp",
     legacy: "reject",
     corsOptions: { exposeHeaders: "mcp-session-id, WWW-Authenticate" },
     allowedOriginHostnames: ["claude.ai", "chatgpt.com", "localhost", "127.0.0.1", "[::1]", new URL(issuer).hostname],
-    ...(tenant ? { authContext: { props: tenant } } : {}),
+    authContext: { props: tenant },
   });
   return requestHandler;
 }
@@ -295,14 +261,13 @@ const authenticatedMcpHandler = requireMcpAuth(
       return Response.json({ error: "The access token has no user or company identity." }, { status: 403 });
     }
 
-    const membership = await findMembership(userId, orgId);
-    if (!membership) {
+    const tenant = await resolveTenantContext(env.AUTH_DB, claims);
+    if (!tenant) {
       return Response.json({ error: "This user is no longer a member of the selected company." }, { status: 403 });
     }
 
     const token = (request.headers.get("authorization") ?? "").slice("Bearer ".length);
     const scopes = typeof claims.scope === "string" ? claims.scope.split(" ").filter(Boolean) : [];
-    const tenant = { userId, orgId, role: membership.role };
     const handler = makeMcpHandler(tenant);
     return handler.fetch(request, {
       authInfo: {

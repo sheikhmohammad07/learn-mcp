@@ -1,4 +1,6 @@
-export type TenantContext = { userId: string; orgId: string; role: string };
+import type { TenantContext } from "./tenant";
+
+export type { TenantContext } from "./tenant";
 
 type MemberRow = { userId: string; name: string; email: string; role: string };
 type MemberListResult =
