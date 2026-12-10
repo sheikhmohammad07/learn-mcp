@@ -3,19 +3,21 @@ import { createMcpHandler, type StatelessMcpHandler } from "agents/mcp/server";
 import { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { requireMcpAuth } from "@better-auth/mcp";
-import { auth, issuer, resource } from "./auth";
+import { auth, getOrganizationAdapter, issuer, resource } from "./auth";
 import { handleMcpCors } from "./mcp-cors";
-import { consentPage, selectCompanyPage, signInPage, ssoPage } from "./auth-pages";
+import { acceptInvitationPage, consentPage, selectCompanyPage, signInPage, ssoPage } from "./auth-pages";
 import {
   companySSOSummaryResponse,
   registerSSOProviderResponse,
   type SSORegistrationDeps,
 } from "./sso-registration";
 import { listCompanyMembers } from "./tenant-security";
-import { resolveTenantContext, type TenantContext } from "./tenant";
+import { resolveTenantContext, tenantKey, type TenantContext } from "./tenant";
 import { toolInputSchemas } from "./tool-input-schemas";
 import { withTenantDatabase } from "./tenant-db";
 import { answerBusinessQuestion, businessQuestions, compareSalesDesigns, createOrder, describeSalesSchema, getSalesSummary, listOrders } from "./sales";
+import { companySettingsSchema, defaultCompanySettings, getCompanySettings, saveCompanySettings, type CompanySettings } from "./company-settings";
+import { inviteCompanyMember, listMyCompanies, removeCompanyMember, requireCompanyAdmin, TenantToolError, type OrganizationManagementAdapter } from "./company-management";
 
 const rowSchema = z.record(z.string(), z.unknown());
 
@@ -59,6 +61,66 @@ async function databaseErrorResult(error: unknown) {
   if (error instanceof RangeError) return errorResult(error.message);
   console.error("Sales database request failed.");
   return errorResult("The sales database could not complete this request. Check the database connection and try again.");
+}
+
+function tenantOperationErrorResult(error: unknown) {
+  if (error instanceof TenantToolError) return errorResult(error.message);
+  if (error instanceof z.ZodError) {
+    const issues = error.issues.map((issue) => `${issue.path.join(".") || "input"}: ${issue.message}`).join(" ");
+    return errorResult(`Invalid company settings. ${issues}`);
+  }
+  console.error("Company administration request failed.");
+  return errorResult("The company operation could not be completed. Check the server configuration and try again.");
+}
+
+async function loadCompanySettings(tenant: TenantContext): Promise<CompanySettings> {
+  return withTenantDatabase(tenant, env, async (client) => {
+    const result = await client.query<{
+      currency: string;
+      fiscal_year_start_month: number;
+      sales_threshold: string;
+    }>(
+      `SELECT currency, fiscal_year_start_month, sales_threshold::text
+         FROM public.company_settings
+        WHERE org_id = $1`,
+      [tenant.orgId],
+    );
+    const row = result.rows[0];
+    if (!row) return defaultCompanySettings;
+    return companySettingsSchema.parse({
+      currency: row.currency.trim(),
+      fiscalYearStartMonth: Number(row.fiscal_year_start_month),
+      salesThreshold: Number(row.sales_threshold),
+    });
+  });
+}
+
+async function persistCompanySettings(tenant: TenantContext, settings: CompanySettings): Promise<CompanySettings> {
+  return withTenantDatabase(tenant, env, async (client) => {
+    const result = await client.query<{
+      currency: string;
+      fiscal_year_start_month: number;
+      sales_threshold: string;
+    }>(
+      `INSERT INTO public.company_settings
+         (org_id, currency, fiscal_year_start_month, sales_threshold, updated_at)
+       VALUES ($1, $2, $3, $4, now())
+       ON CONFLICT (org_id) DO UPDATE SET
+         currency = EXCLUDED.currency,
+         fiscal_year_start_month = EXCLUDED.fiscal_year_start_month,
+         sales_threshold = EXCLUDED.sales_threshold,
+         updated_at = now()
+       RETURNING currency, fiscal_year_start_month, sales_threshold::text`,
+      [tenant.orgId, settings.currency, settings.fiscalYearStartMonth, settings.salesThreshold],
+    );
+    const row = result.rows[0];
+    if (!row) throw new Error("Company settings were not saved.");
+    return companySettingsSchema.parse({
+      currency: row.currency.trim(),
+      fiscalYearStartMonth: Number(row.fiscal_year_start_month),
+      salesThreshold: Number(row.sales_threshold),
+    });
+  });
 }
 
 function createServer(tenant: TenantContext): McpServer {
@@ -237,6 +299,145 @@ function createServer(tenant: TenantContext): McpServer {
     },
   );
 
+  server.registerTool(
+    "list_my_companies",
+    {
+      title: "List my companies",
+      description: "List the companies where the signed-in user is a member and identify this token's company. A token speaks for one company for its whole life; reconnect and choose another company to work there.",
+      inputSchema: toolInputSchemas.list_my_companies,
+      outputSchema: z.object({
+        companies: z.array(z.object({ id: z.string(), name: z.string(), isCurrent: z.boolean() })),
+        message: z.string(),
+      }),
+      annotations: { title: "List my companies", readOnlyHint: true, destructiveHint: false },
+    },
+    async () => {
+      try {
+        const adapter = await getOrganizationAdapter();
+        const result = await listMyCompanies(adapter as unknown as OrganizationManagementAdapter, tenant);
+        return {
+          content: [{ type: "text", text: `${result.message}\n${result.companies.map((company) => `${company.isCurrent ? "Current: " : ""}${company.name} (${company.id})`).join("\n") || "No companies found."}` }],
+          structuredContent: result,
+        };
+      } catch (error) {
+        return tenantOperationErrorResult(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    "get_company_settings",
+    {
+      title: "Get company settings",
+      description: "Read the signed-in company's currency, fiscal year start month, and sales alert threshold.",
+      inputSchema: toolInputSchemas.get_company_settings,
+      outputSchema: z.object({ settings: companySettingsSchema }),
+      annotations: { title: "Get company settings", readOnlyHint: true, destructiveHint: false },
+    },
+    async () => {
+      try {
+        const settings = await getCompanySettings(tenant, env.SETTINGS_KV, () => loadCompanySettings(tenant));
+        return {
+          content: [{ type: "text", text: `Company settings: ${JSON.stringify(settings)}` }],
+          structuredContent: { settings },
+        };
+      } catch (error) {
+        return tenantOperationErrorResult(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    "update_company_settings",
+    {
+      title: "Update company settings",
+      description: "Update the signed-in company's currency, fiscal year start month, and sales alert threshold. Available only to company admins.",
+      inputSchema: toolInputSchemas.update_company_settings,
+      outputSchema: z.object({ settings: companySettingsSchema }),
+      annotations: { title: "Update company settings", readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async ({ currency, fiscalYearStartMonth, salesThreshold }) => {
+      try {
+        requireCompanyAdmin(tenant);
+        const settings = await saveCompanySettings(
+          tenant,
+          env.SETTINGS_KV,
+          { currency, fiscalYearStartMonth, salesThreshold },
+          (value) => persistCompanySettings(tenant, value),
+        );
+        return {
+          content: [{ type: "text", text: `Updated company settings: ${JSON.stringify(settings)}` }],
+          structuredContent: { settings },
+        };
+      } catch (error) {
+        return tenantOperationErrorResult(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    "invite_member",
+    {
+      title: "Invite a company member",
+      description: "Create a member invitation for the signed-in company. Available only to company admins. No email is sent; share the returned acceptance link. The invitee must sign in with a verified email that matches the invitation.",
+      inputSchema: toolInputSchemas.invite_member,
+      outputSchema: z.object({ invitationId: z.string(), email: z.email(), expiresAt: z.string(), acceptUrl: z.string() }),
+      annotations: { title: "Invite company member", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    },
+    async ({ email }) => {
+      try {
+        requireCompanyAdmin(tenant);
+        const context = await auth.$context;
+        const inviter = await context.internalAdapter.findUserById(tenant.userId);
+        if (!inviter) return errorResult("Forbidden (403): the signed-in user could not be verified.");
+        const adapter = await getOrganizationAdapter();
+        const invitation = await inviteCompanyMember(
+          adapter as unknown as OrganizationManagementAdapter,
+          tenant,
+          inviter,
+          email,
+        );
+        const acceptUrl = new URL("/accept-invitation", env.BETTER_AUTH_URL);
+        acceptUrl.searchParams.set("invitationId", invitation.id);
+        const result = {
+          invitationId: invitation.id,
+          email: invitation.email,
+          expiresAt: new Date(invitation.expiresAt).toISOString(),
+          acceptUrl: acceptUrl.toString(),
+        };
+        return {
+          content: [{ type: "text", text: `Created a member invitation for ${result.email}. No email was sent; share this link with the invitee: ${result.acceptUrl}` }],
+          structuredContent: result,
+        };
+      } catch (error) {
+        return tenantOperationErrorResult(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    "remove_member",
+    {
+      title: "Remove a company member",
+      description: "Remove the named email from the signed-in company. Available only to company admins. A removed member's next MCP call is rejected after membership is rechecked.",
+      inputSchema: toolInputSchemas.remove_member,
+      outputSchema: z.object({ email: z.email(), removed: z.literal(true) }),
+      annotations: { title: "Remove company member", readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+    },
+    async ({ email }) => {
+      try {
+        const adapter = await getOrganizationAdapter();
+        const result = await removeCompanyMember(adapter as unknown as OrganizationManagementAdapter, tenant, email);
+        return {
+          content: [{ type: "text", text: `Removed ${result.email} from this company. Their next MCP request is denied.` }],
+          structuredContent: { email: result.email, removed: true as const },
+        };
+      } catch (error) {
+        return tenantOperationErrorResult(error);
+      }
+    },
+  );
+
   return server;
 }
 
@@ -305,6 +506,7 @@ export default {
     const path = new URL(request.url).pathname;
     if (path === "/mcp") return protectedMcpHandler(request);
     if (request.method === "GET" && path === "/sign-in") return Promise.resolve(signInPage());
+    if (request.method === "GET" && path === "/accept-invitation") return Promise.resolve(acceptInvitationPage());
     if (request.method === "GET" && path === "/consent") return Promise.resolve(consentPage());
     if (request.method === "GET" && path === "/select-company") return Promise.resolve(selectCompanyPage());
     if (request.method === "GET" && path === "/sso") return Promise.resolve(ssoPage());

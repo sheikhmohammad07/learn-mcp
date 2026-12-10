@@ -33,4 +33,13 @@ export const toolInputSchemas = {
   }),
   create_order: createOrderInputSchema,
   list_company_members: z.object({ limit: z.number().int().min(1).max(100).default(50) }).strict(),
+  list_my_companies: z.object({}).strict(),
+  get_company_settings: z.object({}).strict(),
+  update_company_settings: z.object({
+    currency: z.string().regex(/^[A-Z]{3}$/).describe("Three-letter ISO currency code, for example USD"),
+    fiscalYearStartMonth: z.number().int().min(1).max(12).describe("Month number when the company's fiscal year begins"),
+    salesThreshold: z.number().finite().min(0).max(1_000_000_000).describe("Minimum sales amount for company alerts, in the selected currency"),
+  }).strict(),
+  invite_member: z.object({ email: z.email().max(320) }).strict(),
+  remove_member: z.object({ email: z.email().max(320) }).strict(),
 };
