@@ -1,0 +1,17 @@
+# Proposed implementation plan
+
+**Use `pg` for Worker queries.** Add `pg` and `@types/pg`. Put Neon connection handling behind a small database module: it receives the authenticated tenant context, creates a `pg.Client`, attaches an error listener, connects, runs the query, and closes the client safely. Keep SQL out of MCP tool handlers. Cloudflare’s current guidance recommends `node-postgres` for Workers and Hyperdrive; the existing compatibility date already enables Node compatibility by default. [Cloudflare’s PostgreSQL connection guide Hyperdrive setup](https://developers.cloudflare.com/hyperdrive/examples/connect-to-postgres/)
+
+**Keep database responsibilities clear.** D1 remains bound as `AUTH_DB` and is used only for Better Auth, sessions, and membership/role checks. Remove the `NOTES` binding and the KV note code: note resources, CRUD tools, and the `summarize_notes` prompt. Keep the admin membership tool on D1. Add fixed-query sales tools from the README: `describe_schema`, `answer_business_question`, and `compare_designs`. Derive orgId from the verified auth context; use parameterized SQL with explicit tenant filters. The Worker should never accept a company ID from tool input.
+
+**Build a small in-project migration runner.** Keep numbered SQL files in `db/migrations/`, and add an npm script that applies them in order and records successful filenames in a migration-history table. Run each migration transactionally and prevent two runners from applying migrations concurrently. This keeps the database history beside the server code, makes a fresh environment reproducible, and gives learners a concrete migration workflow without adding a separate migration framework. Run the runner from a project command using a direct Neon connection string; runtime Worker requests use the database module, with Hyperdrive integration planned for step 06.
+
+**Use your branches deliberately.** Apply and refine migrations on your `dev` branch while developing. Once reviewed, apply the same migrations to `step-05` for the graded step. Don’t use `step-05` as a test database. Each test run should create and own an isolated database—prefer a disposable Neon branch based on the dev branch, or a disposable local Postgres instance—then tear it down even if tests fail. Neon documents branches as isolated environments and specifically describes a branch-per-test-run workflow. [Neon branching workflows](https://neon.com/branching)
+
+## Test plan
+
+Set a dedicated test connection setting such as `TEST_DATABASE_URL`. The test setup should create the temporary database, run the project migration runner, seed known fixtures for multiple companies, execute real SQL, and clean up the database in a `finally` path. Fail fast if the configured test target is the `step-05` graded branch.
+
+Cover migration order and repeat runs, schema description, normalization constraints, seeded query results, parameter handling, and tenant isolation across the three sales tools. These are database integration tests using real Postgres; mocks can still cover pure input parsing, but must not substitute for the SQL checks.
+
+One design choice to settle while implementing: Neon branch creation/deletion can be automated through your Neon CLI or API credentials, or the test command can start a disposable local Postgres instance. Either way, the test run—not a shared developer or graded database—owns the test database.
