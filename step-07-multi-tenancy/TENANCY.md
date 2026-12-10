@@ -18,7 +18,7 @@ Schema-per-tenant is not Stockroom’s default: it retains shared compute while 
 
 ## Tenant context and company-data touchpoints
 
-The company identity comes from a verified access token, never a tool argument, header, URL, or model text. Resolve `{ orgId, userId, role, tier }` once for each authenticated request: validate token claims, re-check current membership and role, and read the tenant tier/routing record. Pass this immutable context to handlers. A membership removal or role demotion must affect the next request. A token represents one selected company for its lifetime; changing company means reconnecting and selecting another company. See [Lesson 18.10](https://agentfactory.panaversity.org/building-ai-workers/securing-connectors/where-the-tenant-comes-from/) and [Lesson 18.14](https://agentfactory.panaversity.org/building-ai-workers/securing-connectors/a-companys-life/).
+The company identity comes from a verified access token, never a tool argument, header, URL, or model text. Resolve `{ orgId, userId, role, tier }` once for each authenticated request: validate token claims, re-check current membership and role, and read the tenant tier/routing record from the D1 tenant directory. Pass this immutable context to handlers. A membership removal or role demotion must affect the next request. A token represents one selected company for its lifetime; changing company means reconnecting and selecting another company. See [Lesson 18.10](https://agentfactory.panaversity.org/building-ai-workers/securing-connectors/where-the-tenant-comes-from/) and [Lesson 18.14](https://agentfactory.panaversity.org/building-ai-workers/securing-connectors/a-companys-life/).
 
 | Surface | Current Step 07 copy | Tenant-context plan |
 | --- | --- | --- |
