@@ -1,6 +1,6 @@
 import type { Client } from "pg";
 
-export const connectorRoleName = "stockroom_step_06_connector";
+export const connectorRoleName = "stockroom_step_07_connector";
 
 export async function configureConnectorLogin(client: Client, password?: string): Promise<void> {
   const role = await client.query("SELECT 1 FROM pg_roles WHERE rolname = $1", [connectorRoleName]);
