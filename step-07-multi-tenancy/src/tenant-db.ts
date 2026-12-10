@@ -1,5 +1,6 @@
 import type { Client } from "pg";
 import type { TenantContext } from "./tenant-security";
+import { tenantKey } from "./tenant";
 
 type HyperdriveBinding = { connectionString: string };
 type TenantBindings = { HYPERDRIVE: HyperdriveBinding };
@@ -19,7 +20,12 @@ export async function withTenantDatabase<T, Bindings extends TenantBindings>(
 ): Promise<T> {
   const selected = tenantHyperdriveBinding(tenant, bindings);
   if (!selected) throw new Error("Tenant database route is not configured.");
-  return forTenant({ orgId: tenant.orgId, connectionString: selected.connectionString }, work);
+  const result = await forTenant({ orgId: tenant.orgId, connectionString: selected.connectionString }, work);
+  console.info("tenant database transaction completed", {
+    tenant: tenantKey(tenant),
+    binding: tenant.tier === "shared" ? "HYPERDRIVE" : tenant.databaseBindingName,
+  });
+  return result;
 }
 
 /** Resolve the configured connection by verified tenant routing metadata. */
