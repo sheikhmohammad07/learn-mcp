@@ -124,7 +124,19 @@ export function createAuth(settings: AuthSettings) {
     },
   },
   plugins: [
-    organization({ creatorRole: "admin" }),
+    organization({
+      creatorRole: "admin",
+      organizationHooks: {
+        afterCreateOrganization: async ({ organization }) => {
+          if (!database) return;
+          await database.prepare(
+            "INSERT INTO tenant_directory (organizationId, tier) VALUES (?1, 'shared') ON CONFLICT (organizationId) DO NOTHING",
+          )
+            .bind(organization.id)
+            .run();
+        },
+      },
+    }),
     jwt({ disableSettingJwtHeader: true }),
     sso({
       // Only a company admin may register an identity provider, whatever
