@@ -5,6 +5,7 @@ export type TenantContext = {
   readonly userId: string;
   readonly role: string;
   readonly tier: TenantTier;
+  readonly databaseBindingName: string | null;
 };
 
 export type TenantEnvelope = {
@@ -21,6 +22,7 @@ type VerifiedTokenClaims = {
 type TenantDirectoryRow = {
   role: string;
   tier: string;
+  databaseBindingName: string | null;
 };
 
 function isTenantTier(value: string): value is TenantTier {
@@ -37,9 +39,10 @@ export async function resolveTenantContext(
   if (typeof userId !== "string" || !userId || typeof orgId !== "string" || !orgId) return null;
 
   const row = await database.prepare(
-    `SELECT member.role AS role, tenant_directory.tier AS tier
+    `SELECT member.role AS role, tenants.tier AS tier,
+            tenants.database_binding_name AS databaseBindingName
        FROM member
-       INNER JOIN tenant_directory ON tenant_directory.organizationId = member.organizationId
+       INNER JOIN tenants ON tenants.org_id = member.organizationId
       WHERE member.userId = ?1 AND member.organizationId = ?2
       LIMIT 1`,
   )
@@ -47,7 +50,13 @@ export async function resolveTenantContext(
     .first<TenantDirectoryRow>();
 
   if (!row || typeof row.role !== "string" || !isTenantTier(row.tier)) return null;
-  return Object.freeze({ orgId, userId, role: row.role, tier: row.tier });
+  if (row.tier === "shared" && row.databaseBindingName !== null) return null;
+  if (row.tier === "enterprise" && !isValidBindingName(row.databaseBindingName)) return null;
+  return Object.freeze({ orgId, userId, role: row.role, tier: row.tier, databaseBindingName: row.databaseBindingName });
+}
+
+function isValidBindingName(value: unknown): value is string {
+  return typeof value === "string" && /^[A-Z][A-Z0-9_]*$/.test(value);
 }
 
 /** Build a company-scoped Workers KV key from verified request context. */

@@ -1,12 +1,42 @@
 import type { Client } from "pg";
 import type { TenantContext } from "./tenant-security";
 
+type HyperdriveBinding = { connectionString: string };
+type TenantBindings = { HYPERDRIVE: HyperdriveBinding };
+
 export type TenantExecutionContext = Pick<TenantContext, "orgId"> & {
   /** Present only for local owner scripts and disposable database tests. */
   client?: Client;
   /** The Worker passes its Hyperdrive binding; it is never accepted from tool input. */
   connectionString?: string;
 };
+
+/** Selects a business database from verified tenant metadata, then applies RLS context. */
+export async function withTenantDatabase<T, Bindings extends TenantBindings>(
+  tenant: Pick<TenantContext, "orgId" | "tier" | "databaseBindingName">,
+  bindings: Bindings,
+  work: (client: Client) => Promise<T>,
+): Promise<T> {
+  const selected = tenantHyperdriveBinding(tenant, bindings);
+  if (!selected) throw new Error("Tenant database route is not configured.");
+  return forTenant({ orgId: tenant.orgId, connectionString: selected.connectionString }, work);
+}
+
+/** Resolve the configured connection by verified tenant routing metadata. */
+export function tenantHyperdriveBinding<Bindings extends TenantBindings>(
+  tenant: Pick<TenantContext, "tier" | "databaseBindingName">,
+  bindings: Bindings,
+): HyperdriveBinding | undefined {
+  if (tenant.tier === "shared") {
+    return bindings.HYPERDRIVE;
+  }
+  const name = tenant.databaseBindingName;
+  if (!name || !/^[A-Z][A-Z0-9_]*$/.test(name)) return undefined;
+  const candidate: unknown = (bindings as Record<string, unknown>)[name];
+  if (candidate && typeof candidate === "object" && "connectionString" in candidate &&
+      typeof candidate.connectionString === "string") return candidate as HyperdriveBinding;
+  return undefined;
+}
 
 export async function forTenant<T>(
   ctx: TenantExecutionContext,

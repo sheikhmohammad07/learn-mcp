@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { listCompanyMembers, type TenantContext } from "../src/tenant-security";
 
-const admin: TenantContext = { userId: "user-owner", orgId: "company-a", role: "admin" };
-const member: TenantContext = { userId: "user-member", orgId: "company-a", role: "member" };
+const admin: TenantContext = { userId: "user-owner", orgId: "company-a", role: "admin", tier: "shared", databaseBindingName: null };
+const member: TenantContext = { userId: "user-member", orgId: "company-a", role: "member", tier: "shared", databaseBindingName: null };
 
 describe("company member authorization", () => {
   it("returns a clear forbidden result for members without querying D1", async () => {

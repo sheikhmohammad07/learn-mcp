@@ -9,13 +9,13 @@ import {
 import { listCompanyMembers } from "../src/tenant-security";
 
 const claims = { sub: "user-a", org_id: "company-a" };
-const context: TenantContext = { orgId: "company-a", userId: "user-a", role: "admin", tier: "shared" };
+const context: TenantContext = { orgId: "company-a", userId: "user-a", role: "admin", tier: "shared", databaseBindingName: null };
 
-function membershipDatabase(read: () => { role: string; tier: string } | null) {
+function membershipDatabase(read: () => { role: string; tier: string; databaseBindingName: string | null } | null) {
   const calls: unknown[][] = [];
   const database = {
     prepare(query: string) {
-      expect(query).toContain("INNER JOIN tenant_directory");
+      expect(query).toContain("INNER JOIN tenants");
       return {
         bind(...values: unknown[]) {
           calls.push(values);
@@ -29,19 +29,20 @@ function membershipDatabase(read: () => { role: string; tier: string } | null) {
 
 describe("request-scoped tenant context", () => {
   it("uses the token company and current membership role and tier", async () => {
-    const { database, calls } = membershipDatabase(() => ({ role: "admin", tier: "enterprise" }));
+    const { database, calls } = membershipDatabase(() => ({ role: "admin", tier: "enterprise", databaseBindingName: "HYPERDRIVE_ENTERPRISE" }));
 
     await expect(resolveTenantContext(database, { ...claims, company: "company-b" })).resolves.toEqual({
       orgId: "company-a",
       userId: "user-a",
       role: "admin",
       tier: "enterprise",
+      databaseBindingName: "HYPERDRIVE_ENTERPRISE",
     });
     expect(calls).toEqual([["user-a", "company-a"]]);
   });
 
   it("rejects a removed member's still-valid token on every request", async () => {
-    let currentMembership: { role: string; tier: string } | null = { role: "admin", tier: "shared" };
+    let currentMembership: { role: string; tier: string; databaseBindingName: string | null } | null = { role: "admin", tier: "shared", databaseBindingName: null };
     const { database } = membershipDatabase(() => currentMembership);
 
     await expect(resolveTenantContext(database, claims)).resolves.toMatchObject({ role: "admin" });
@@ -50,11 +51,11 @@ describe("request-scoped tenant context", () => {
   });
 
   it("reads a demoted role from D1 instead of retaining the token's old role", async () => {
-    let currentMembership = { role: "admin", tier: "shared" };
+    let currentMembership = { role: "admin", tier: "shared", databaseBindingName: null as string | null };
     const { database } = membershipDatabase(() => currentMembership);
 
     const before = await resolveTenantContext(database, claims);
-    currentMembership = { role: "member", tier: "shared" };
+    currentMembership = { role: "member", tier: "shared", databaseBindingName: null };
     const after = await resolveTenantContext(database, claims);
 
     expect(before?.role).toBe("admin");
@@ -72,7 +73,7 @@ describe("request-scoped tenant context", () => {
   });
 
   it("fails closed for missing claims, membership, or an invalid tier", async () => {
-    const { database } = membershipDatabase(() => ({ role: "admin", tier: "unknown" }));
+    const { database } = membershipDatabase(() => ({ role: "admin", tier: "unknown", databaseBindingName: null }));
 
     await expect(resolveTenantContext(database, { sub: "user-a" })).resolves.toBeNull();
     await expect(resolveTenantContext(database, claims)).resolves.toBeNull();

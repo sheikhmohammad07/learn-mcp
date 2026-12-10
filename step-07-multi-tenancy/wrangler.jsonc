@@ -23,11 +23,17 @@
       "database_id": "f80a825f-1f38-4f4f-bdd0-f6635d5c4af3"
     }
   ],
-  // Production branch Hyperdrive. SQL response caching is disabled for RLS safety.
+  // Shared production branch. SQL response caching is disabled for RLS safety.
   "hyperdrive": [
     {
       "binding": "HYPERDRIVE",
-      "id": "REPLACE_WITH_STEP_07_HYPERDRIVE_ID",
+      "id": "55eb6d3ba24d44fea926e2664083dee4",
+      "localConnectionString": "postgresql://test:test@127.0.0.1:5432/learn_mcp_test"
+    },
+    {
+      // Dedicated Stockroom enterprise Neon project; configure a separate binding per dedicated project.
+      "binding": "HYPERDRIVE_ENTERPRISE_STOCKROOM",
+      "id": "1ec21d47961446d4816d3a30f6c98aa1",
       "localConnectionString": "postgresql://test:test@127.0.0.1:5432/learn_mcp_test"
     }
   ]

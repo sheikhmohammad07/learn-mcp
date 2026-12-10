@@ -130,7 +130,7 @@ export function createAuth(settings: AuthSettings) {
         afterCreateOrganization: async ({ organization }) => {
           if (!database) return;
           await database.prepare(
-            "INSERT INTO tenant_directory (organizationId, tier) VALUES (?1, 'shared') ON CONFLICT (organizationId) DO NOTHING",
+            "INSERT INTO tenants (org_id, tier) VALUES (?1, 'shared') ON CONFLICT (org_id) DO NOTHING",
           )
             .bind(organization.id)
             .run();
