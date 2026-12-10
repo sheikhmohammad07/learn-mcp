@@ -4,6 +4,7 @@ import { sso } from "@better-auth/sso";
 import { betterAuth } from "better-auth";
 import { APIError } from "better-auth/api";
 import { jwt, organization } from "better-auth/plugins";
+import { getOrgAdapter } from "better-auth/plugins/organization";
 import { fetchClientMetadataResource } from "./cimd-fetch";
 
 export type AuthSettings = {
@@ -87,6 +88,31 @@ export function createAuth(settings: AuthSettings) {
   const findMembership = (userId: string, organizationId: string) =>
     lookupMembership(getDatabase(), userId, organizationId);
 
+  const organizationOptions = {
+    creatorRole: "admin",
+    requireEmailVerificationOnInvitation: true,
+    organizationHooks: {
+      beforeAcceptInvitation: async ({ invitation, user }: {
+        invitation: { email: string };
+        user: { email: string; emailVerified: boolean };
+      }) => {
+        const matches = user.email.trim().toLowerCase() === invitation.email.trim().toLowerCase();
+        if (!user.emailVerified || !matches) {
+          throw new APIError("FORBIDDEN", { message: "A signed-in account with a verified matching email is required to accept this invitation." });
+        }
+      },
+      afterCreateOrganization: async ({ organization }: { organization: { id: string } }) => {
+        if (!database) return;
+        await database.prepare(
+          "INSERT INTO tenants (org_id, tier) VALUES (?1, 'shared') ON CONFLICT (org_id) DO NOTHING",
+        )
+          .bind(organization.id)
+          .run();
+      },
+    },
+  } as const;
+  const organizationPlugin = organization(organizationOptions);
+
   let createPersonalOrganization: (user: { id: string; name: string }) => Promise<void> = async () => {};
 
   const auth = betterAuth({
@@ -124,19 +150,7 @@ export function createAuth(settings: AuthSettings) {
     },
   },
   plugins: [
-    organization({
-      creatorRole: "admin",
-      organizationHooks: {
-        afterCreateOrganization: async ({ organization }) => {
-          if (!database) return;
-          await database.prepare(
-            "INSERT INTO tenants (org_id, tier) VALUES (?1, 'shared') ON CONFLICT (org_id) DO NOTHING",
-          )
-            .bind(organization.id)
-            .run();
-        },
-      },
-    }),
+    organizationPlugin,
     jwt({ disableSettingJwtHeader: true }),
     sso({
       // Only a company admin may register an identity provider, whatever
@@ -214,5 +228,13 @@ export function createAuth(settings: AuthSettings) {
     });
   };
 
-  return { auth, issuer, resource };
+  return {
+    auth,
+    issuer,
+    resource,
+    getOrganizationAdapter: async () => getOrgAdapter(
+      await auth.$context as unknown as Parameters<typeof getOrgAdapter>[0],
+      organizationOptions,
+    ),
+  };
 }

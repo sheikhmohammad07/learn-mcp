@@ -63,7 +63,7 @@ export function signInPage(): Response {
     <button>Continue with your company</button></form>
     <p class="hint" id="note"></p>`;
   const script = sharedScript + `
-    async function finishSignIn(){go(await call("oauth2/continue",{postLogin:true}))}
+    async function finishSignIn(){const returnTo=params.get("returnTo");if(returnTo&&returnTo.startsWith("/")&&!returnTo.startsWith("//")){location.assign(returnTo);return}go(await call("oauth2/continue",{postLogin:true}))}
     document.querySelector("#signin").addEventListener("submit",async event=>{event.preventDefault();try{await call("sign-in/email",{email:event.target.email.value,password:event.target.password.value});await finishSignIn()}catch(error){fail(error)}});
     const signup=document.querySelector("#signup");document.querySelector("#show-signup").addEventListener("click",()=>{signup.hidden=!signup.hidden});
     signup.addEventListener("submit",async event=>{event.preventDefault();try{await call("sign-up/email",{name:event.target.name.value,email:event.target.email.value,password:event.target.password.value});await finishSignIn()}catch(error){fail(error)}});
@@ -84,6 +84,37 @@ export function signInPage(): Response {
     }
   `;
   return html("Sign in", body, script);
+}
+
+export function acceptInvitationPage(): Response {
+  const body = `<p>Sign in with the invited account to accept this company invitation. The email must be verified and match the invitation.</p>
+    <p id="identity" class="hint" aria-live="polite">Checking your sign-in…</p>
+    <button id="accept" hidden>Accept invitation</button>`;
+  const script = sharedScript + `
+    const invitationId=params.get("invitationId");
+    const accept=document.querySelector("#accept");
+    async function load(){
+      if(!invitationId){fail(new Error("This invitation link is missing its invitation ID."));return}
+      try{
+        const response=await fetch("/api/auth/get-session",{credentials:"same-origin"});
+        const session=await response.json().catch(()=>null);
+        if(!response.ok||!session||!session.user){
+          const returnTo=location.pathname+location.search;
+          document.querySelector("#identity").textContent="Sign in to the invited account to continue.";
+          const link=document.createElement("a");link.href="/sign-in?returnTo="+encodeURIComponent(returnTo);link.textContent="Sign in";document.querySelector("#identity").append(" ",link);return;
+        }
+        if(!session.user.emailVerified){document.querySelector("#identity").textContent="This account's email is not verified. Verify it, then return to this invitation.";return}
+        document.querySelector("#identity").textContent="Signed in as "+session.user.email+". Accepting will add this account as a member.";
+        accept.hidden=false;
+      }catch(error){fail(error)}
+    }
+    accept.addEventListener("click",async()=>{accept.disabled=true;try{
+      const result=await call("organization/accept-invitation",{invitationId});
+      document.querySelector("#identity").textContent="Invitation accepted. Reconnect your MCP client and choose this company to work there.";accept.hidden=true;
+    }catch(error){accept.disabled=false;fail(error)}});
+    load();
+  `;
+  return html("Accept company invitation", body, script);
 }
 
 export function consentPage(): Response {
