@@ -185,7 +185,10 @@ function createServer(): McpServer {
           fromDate, toDate, customerId, productId, limit: pageSize, cursor,
         }));
         return {
-          content: [{ type: "text", text: `Orders (${result.orders.length} on this page; revenue ${result.pageRevenue}):\n${formatRows(result.orders)}` }],
+          content: [{
+            type: "text",
+            text: `Orders (${result.orders.length} on this page; page revenue ${result.pageRevenue}):\n${formatRows(result.orders)}\n\nPagination: hasMore=${result.hasMore}; nextCursor=${result.nextCursor ?? "none"}`,
+          }],
           structuredContent: result,
         };
       } catch (error) {
