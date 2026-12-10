@@ -94,12 +94,14 @@ export async function seedCompany(client: Client, targetOrgId: string): Promise<
 }
 
 async function main() {
-  const targetOrgId = process.argv[2]?.trim();
+  const args = process.argv.slice(2);
+  const productionTarget = args.includes("--production");
+  const targetOrgId = args.filter((argument) => argument !== "--production")[0]?.trim();
   if (!targetOrgId || targetOrgId === "demo-stockroom") {
-    throw new Error("Pass your signed-in company ID: npm run db:seed -- <org-id>");
+    throw new Error("Pass your signed-in company ID: npm run db:seed -- [--production] <org-id>");
   }
 
-  const client = new PgClient({ connectionString: await requireSetting("DATABASE_URL") });
+  const client = new PgClient({ connectionString: await requireSetting(productionTarget ? "PRODUCTION_DATABASE_URL" : "DATABASE_URL") });
   client.on("error", () => console.error("Seed database connection reported an error."));
   await client.connect();
   try {
