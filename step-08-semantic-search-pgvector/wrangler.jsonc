@@ -1,0 +1,46 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "learn-mcp-step-08",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-11",
+  "compatibility_flags": ["fetch_redirect_error"],
+  "secrets": {
+    "required": ["BETTER_AUTH_SECRET", "BETTER_AUTH_URL"]
+  },
+  "vars": {
+    // HTTPS origins of company identity providers the server may fetch
+    // discovery documents from. Empty by default; override it in .dev.vars
+    // or with `wrangler secret put SSO_TRUSTED_IDP_ORIGINS`.
+    "SSO_TRUSTED_IDP_ORIGINS": ""
+  },
+  "alias": {
+    "zod/v4": "zod"
+  },
+  "d1_databases": [
+    {
+      "binding": "AUTH_DB",
+      "database_name": "learn-mcp-step-08-auth",
+      "database_id": "d81ba0e1-7fdd-48fe-9b25-723cbda1eb99"
+    }
+  ],
+  "kv_namespaces": [
+    {
+      "binding": "SETTINGS_KV",
+      "id": "17dc466acef7406cb7013f66a6e2afe6"
+    }
+  ],
+  // Shared production branch. SQL response caching is disabled for RLS safety.
+  "hyperdrive": [
+    {
+      "binding": "HYPERDRIVE",
+      "id": "4c00b3ddaaf0433db9f76b98b97f0171",
+      "localConnectionString": "postgresql://test:test@127.0.0.1:5432/learn_mcp_test"
+    },
+    {
+      // Dedicated Stockroom enterprise Neon project; configure a separate binding per dedicated project.
+      "binding": "HYPERDRIVE_ENTERPRISE_STOCKROOM",
+      "id": "76f767d37c6d44e890d21951de307a36",
+      "localConnectionString": "postgresql://test:test@127.0.0.1:5432/learn_mcp_test"
+    }
+  ]
+}
