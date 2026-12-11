@@ -17,6 +17,11 @@ const validInputs: Record<keyof typeof toolInputSchemas, Record<string, unknown>
   remove_member: { email: "member@example.com" },
   search_sales_policy: { query: "Can a new customer get a discount?" },
   find_products: { query: "packing tape", limit: 5 },
+  add_policy_document: {
+    documentId: "discounts",
+    title: "Discounts",
+    content: "# Discounts\n\n1. New customers get 10 percent off a first order.\n",
+  },
 };
 
 describe("tool tenant identity inputs", () => {
@@ -29,4 +34,31 @@ describe("tool tenant identity inputs", () => {
       }
     },
   );
+});
+
+describe("add_policy_document input limits", () => {
+  const schema = toolInputSchemas.add_policy_document;
+
+  it("explains the 20,000 character limit instead of returning an opaque error", () => {
+    const result = schema.safeParse({
+      documentId: "discounts",
+      title: "Discounts",
+      content: "# Discounts\n\n1. " + "a".repeat(20_000),
+    });
+    expect(result.success).toBe(false);
+    expect(result.error?.issues[0]?.message).toMatch(/20,000 characters/);
+  });
+
+  it("refuses a document ID that is not a lowercase slug", () => {
+    expect(schema.safeParse({
+      documentId: "Discounts 2026",
+      title: "Discounts",
+      content: "# Discounts\n\n1. A rule.",
+    }).success).toBe(false);
+  });
+
+  it("refuses an empty document and an empty title", () => {
+    expect(schema.safeParse({ documentId: "discounts", title: "Discounts", content: "" }).success).toBe(false);
+    expect(schema.safeParse({ documentId: "discounts", title: "  ", content: "# D\n\n1. A rule." }).success).toBe(false);
+  });
 });

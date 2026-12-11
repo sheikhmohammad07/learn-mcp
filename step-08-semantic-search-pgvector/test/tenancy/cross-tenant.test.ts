@@ -78,8 +78,8 @@ function membershipDb(memberships: Map<string, string>) {
   } as unknown as D1Database;
 }
 
-async function callMcp(method: string, params: Record<string, unknown> = {}) {
-  const handler = makeMcpHandler(companyA);
+async function callMcp(method: string, params: Record<string, unknown> = {}, tenant: TenantContext = companyA) {
+  const handler = makeMcpHandler(tenant);
   const response = await handler.fetch(new Request("http://localhost/mcp", {
     method: "POST",
     headers: {
@@ -109,7 +109,7 @@ async function callMcp(method: string, params: Record<string, unknown> = {}) {
       clientId: "tenancy-test",
       scopes: ["mcp:tools"],
       resource: new URL("http://localhost/mcp"),
-      extra: { props: companyA },
+      extra: { props: tenant },
     },
   });
   const text = await response.text();
@@ -119,7 +119,9 @@ async function callMcp(method: string, params: Record<string, unknown> = {}) {
     result?: {
       resources?: unknown[];
       prompts?: unknown[];
-      tools?: Array<{ name: string; annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean } }>;
+      content?: Array<{ type?: string; text?: string }>;
+      isError?: boolean;
+      tools?: Array<{ name: string; annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean; idempotentHint?: boolean } }>;
     };
     error?: { message?: string };
   } };
@@ -166,6 +168,11 @@ describe("Step 08 cross-tenant matrix", () => {
       remove_member: { email: "member@example.test" },
       search_sales_policy: { query: "discount for a new customer" },
       find_products: { query: "packing tape", limit: 5 },
+      add_policy_document: {
+        documentId: "discounts",
+        title: "Discounts",
+        content: "# Discounts\n\n1. New customers get 10 percent off a first order.\n",
+      },
     };
     expect(Object.keys(toolInputSchemas).sort()).toEqual(Object.keys(validInputs).sort());
     for (const [toolName, schema] of Object.entries(toolInputSchemas)) {
@@ -217,6 +224,41 @@ describe("Step 08 cross-tenant matrix", () => {
       expect(tool?.annotations?.readOnlyHint).toBe(true);
       expect(tool?.annotations?.destructiveHint).toBe(false);
     }
+  });
+
+  it("marks add_policy_document as an admin write that replaces passages", async () => {
+    const result = await callMcp("tools/list");
+    const tool = result.payload.result?.tools?.find((entry) => entry.name === "add_policy_document");
+    expect(tool).toBeDefined();
+    expect(tool?.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: true, idempotentHint: true });
+  });
+
+  it("refuses add_policy_document for a member with a clear 403 message", async () => {
+    const member: TenantContext = { ...companyA, role: "member" };
+    const result = await callMcp("tools/call", {
+      name: "add_policy_document",
+      arguments: {
+        documentId: "discounts",
+        title: "Discounts",
+        content: "# Discounts\n\n1. New customers get 10 percent off a first order.\n",
+      },
+    }, member);
+
+    expect(result.payload.result?.isError).toBe(true);
+    expect(result.payload.result?.content?.[0]?.text).toMatch(/Forbidden \(403\)/);
+  });
+
+  it("returns the document size limit as a tool error, not a crash", async () => {
+    const result = await callMcp("tools/call", {
+      name: "add_policy_document",
+      arguments: {
+        documentId: "discounts",
+        title: "Discounts",
+        content: "# Discounts\n\n1. " + "a".repeat(20_000),
+      },
+    });
+
+    expect(result.payload.error?.message ?? result.payload.result?.content?.[0]?.text).toMatch(/20,000 characters/);
   });
 
   it("denies switching to a non-member company and denies the removed member's next request", async () => {

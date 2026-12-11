@@ -19,7 +19,7 @@ import { answerBusinessQuestion, businessQuestions, compareSalesDesigns, createO
 import { companySettingsSchema, defaultCompanySettings, getCompanySettings, saveCompanySettings, type CompanySettings } from "./company-settings";
 import { inviteCompanyMember, listMyCompanies, removeCompanyMember, requireCompanyAdmin, TenantToolError, type OrganizationManagementAdapter } from "./company-management";
 import { createEmbedder, EmbeddingError } from "./embeddings";
-import { findProductsByMeaning, searchPolicyPassages } from "./retrieval";
+import { findProductsByMeaning, replacePolicyDocument, searchPolicyPassages, splitPolicyRules } from "./retrieval";
 
 const rowSchema = z.record(z.string(), z.unknown());
 
@@ -77,6 +77,7 @@ function tenantOperationErrorResult(error: unknown) {
 
 function retrievalErrorResult(error: unknown) {
   if (error instanceof RangeError || error instanceof EmbeddingError) return errorResult(error.message);
+  if (error instanceof TenantToolError) return errorResult(error.message);
   console.error("Search by meaning failed.");
   return errorResult("The search could not be completed. Check the AI binding and database connection, then try again.");
 }
@@ -342,6 +343,53 @@ function createServer(tenant: TenantContext): McpServer {
             ).join("\n")}`;
         return {
           content: [{ type: "text" as const, text }],
+          structuredContent: result,
+        };
+      } catch (error) {
+        return retrievalErrorResult(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    "add_policy_document",
+    {
+      title: "Add or replace a sales policy document",
+      description: "Add a sales policy document to the signed-in company, or replace the previous version of that document. Available only to company admins. The content must start with a '# Title' line and then numbered rules such as '1. ...'; each rule becomes one searchable passage, and the document is limited to 20,000 characters. Every passage is embedded so search by meaning can cite its document and line. Replacing a document deletes its old passages and keeps the returned version number.",
+      inputSchema: toolInputSchemas.add_policy_document,
+      outputSchema: z.object({
+        documentId: z.string(),
+        title: z.string(),
+        version: z.number().int(),
+        passageCount: z.number().int(),
+      }),
+      annotations: { title: "Add or replace a policy document", readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+    },
+    async ({ documentId, title, content }) => {
+      try {
+        requireCompanyAdmin(tenant);
+        // Normalise line endings before splitting and storing so a cited line
+        // number matches the stored document exactly. Embedding is a network
+        // call, so it finishes before the tenant transaction opens.
+        const normalizedContent = content.replace(/\r\n?/g, "\n");
+        const parsed = splitPolicyRules(normalizedContent);
+        const embedder = createEmbedder(env.AI, env.EMBEDDINGS);
+        const embeddings = await embedder.embed(parsed.rules.map((rule) => rule.content));
+        const result = await withTenantDatabase(tenant, env, (client) =>
+          replacePolicyDocument(client, tenant.orgId, {
+            documentId,
+            title,
+            sourceFile: null,
+            content: normalizedContent,
+            model: embedder.model,
+            rules: parsed.rules,
+            embeddings,
+          }));
+        return {
+          content: [{
+            type: "text" as const,
+            text: `Saved "${result.title}" (${result.documentId}) as version ${result.version} with ${result.passageCount} searchable passage${result.passageCount === 1 ? "" : "s"}.`,
+          }],
           structuredContent: result,
         };
       } catch (error) {

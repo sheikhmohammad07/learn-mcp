@@ -5,7 +5,7 @@ import { Client } from "pg";
 import { readSetting, requireSetting } from "./database-config";
 import { forTenant } from "../src/tenant-db";
 import { embedTexts, REAL_EMBEDDING_MODEL, type EmbeddingModelRunner } from "../src/embeddings";
-import { splitPolicyRules, type PolicyRule } from "../src/retrieval";
+import { splitPolicyRules, replacePolicyDocument, type PolicyRule } from "../src/retrieval";
 
 type Company = {
   readonly name: "shared" | "enterprise";
@@ -164,43 +164,16 @@ async function loadCompany(
 
     await forTenant({ client, orgId: slot.orgId }, async (tx) => {
       for (const document of embeddedDocuments) {
-        const saved = await tx.query<{ version: number }>(
-          `INSERT INTO public.policy_documents
-             (org_id, document_id, title, source_file, content, version, updated_at)
-           VALUES ($1, $2, $3, $4, $5, 1, now())
-           ON CONFLICT (org_id, document_id) DO UPDATE SET
-             title = EXCLUDED.title,
-             source_file = EXCLUDED.source_file,
-             content = EXCLUDED.content,
-             version = CASE
-               WHEN public.policy_documents.content IS DISTINCT FROM EXCLUDED.content
-               THEN public.policy_documents.version + 1
-               ELSE public.policy_documents.version
-             END,
-             updated_at = CASE
-               WHEN public.policy_documents.content IS DISTINCT FROM EXCLUDED.content
-               THEN now()
-               ELSE public.policy_documents.updated_at
-             END
-           RETURNING version`,
-          [slot.orgId, document.documentId, document.title, document.sourceFile, document.content],
-        );
-        const version = saved.rows[0]?.version;
-        if (!version) throw new Error(`The document ${document.documentId} was not saved.`);
-
-        await tx.query(
-          "DELETE FROM public.policy_passages WHERE org_id = $1 AND document_id = $2",
-          [slot.orgId, document.documentId],
-        );
-        for (const [index, rule] of document.rules.entries()) {
-          await tx.query(
-            `INSERT INTO public.policy_passages
-               (org_id, document_id, line, content, embedding, embedding_model, updated_at)
-             VALUES ($1, $2, $3, $4, $5::vector, $6, now())`,
-            [slot.orgId, document.documentId, rule.line, rule.content, JSON.stringify(document.vectors[index]), model],
-          );
-        }
-        console.log(`${slot.name}/${document.documentId}: version ${version}, ${document.rules.length} passages`);
+        const saved = await replacePolicyDocument(tx, slot.orgId, {
+          documentId: document.documentId,
+          title: document.title,
+          sourceFile: document.sourceFile,
+          content: document.content,
+          model,
+          rules: document.rules,
+          embeddings: document.vectors,
+        });
+        console.log(`${slot.name}/${saved.documentId}: version ${saved.version}, ${saved.passageCount} passages`);
       }
 
       for (const [index, product] of products.rows.entries()) {

@@ -52,4 +52,10 @@ export const toolInputSchemas = {
     limit: z.number().int().min(1).max(10).default(5)
       .describe("How many products to return; defaults to 5"),
   }).strict(),
+  add_policy_document: z.object({
+    documentId: z.string().trim().regex(/^[a-z0-9][a-z0-9-]{0,63}$/, "Use a lowercase document ID such as \"discounts\" (letters, numbers, hyphens)."),
+    title: z.string().trim().min(1).max(200).describe("The document title shown in search results."),
+    content: z.string().min(1).max(20_000, "Keep the policy document to 20,000 characters or fewer; split a longer policy into separate documents.")
+      .describe("The full policy document in Markdown: a '# Title' line followed by numbered rules like '1. ...'."),
+  }).strict(),
 };

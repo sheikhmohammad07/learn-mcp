@@ -12,10 +12,12 @@ import {
 import {
   findProductsByMeaning,
   POLICY_ABSTAIN_MESSAGE,
+  POLICY_DOCUMENT_TOO_LARGE_MESSAGE,
   POLICY_RESULT_LIMIT,
   policySimilarityThreshold,
   PRODUCT_EMPTY_MESSAGE,
   productSimilarityThreshold,
+  replacePolicyDocument,
   searchPolicyPassages,
   splitPolicyRules,
 } from "../src/retrieval";
@@ -359,5 +361,173 @@ describe("product search", () => {
       findProductsByMeaning(tx, "company-a", testEmbedding("weather forecast"), TEST_EMBEDDING_MODEL));
     expect(result.matches).toEqual([]);
     expect(result.message).toBe(PRODUCT_EMPTY_MESSAGE);
+  });
+});
+
+type StoredDocument = {
+  orgId: string;
+  documentId: string;
+  title: string;
+  sourceFile: string | null;
+  content: string;
+  version: number;
+};
+
+type StoredDocumentPassage = { line: number; content: string; model: string; embedding: string };
+
+function documentWriteClient() {
+  let tenant: string | null = null;
+  const documents = new Map<string, StoredDocument>();
+  const passages = new Map<string, StoredDocumentPassage[]>();
+  const writes: string[] = [];
+  const key = (orgId: string, documentId: string) => `${orgId}:${documentId}`;
+  const client = {
+    async query(sql: string, values: unknown[] = []) {
+      if (sql.includes("set_config('app.tenant_id'")) {
+        tenant = String(values[0]);
+        return { rows: [], rowCount: 0 };
+      }
+      if (/^\s*insert\s+into\s+public\.policy_documents/i.test(sql)) {
+        const [orgId, documentId, title, sourceFile, content] = values as [string, string, string, string | null, string];
+        // Model forced row-level security: another company's row is invisible
+        // and a write carrying it is refused.
+        if (tenant === null || orgId !== tenant) {
+          throw new Error("new row violates row-level security policy for table \"policy_documents\"");
+        }
+        const existing = documents.get(key(orgId, documentId));
+        const version = existing ? existing.version + (existing.content === content ? 0 : 1) : 1;
+        documents.set(key(orgId, documentId), { orgId, documentId, title, sourceFile, content, version });
+        writes.push("document");
+        return { rows: [{ version }], rowCount: 1 };
+      }
+      if (/^\s*delete\s+from\s+public\.policy_passages/i.test(sql)) {
+        const [orgId, documentId] = values as [string, string];
+        passages.delete(key(orgId, documentId));
+        return { rows: [], rowCount: 1 };
+      }
+      if (/^\s*insert\s+into\s+public\.policy_passages/i.test(sql)) {
+        const [orgId, documentId, line, content, embedding, model] = values as [string, string, number, string, string, string];
+        if (tenant === null || orgId !== tenant) {
+          throw new Error("new row violates row-level security policy for table \"policy_passages\"");
+        }
+        const list = passages.get(key(orgId, documentId)) ?? [];
+        list.push({ line, content, model, embedding });
+        passages.set(key(orgId, documentId), list);
+        writes.push("passage");
+        return { rows: [], rowCount: 1 };
+      }
+      return { rows: [], rowCount: 0 };
+    },
+  };
+  return { client: client as never, documents, passages, writes };
+}
+
+function policyDocumentWrite(orgId: string, content: string, documentId = "discounts", title = "Discounts") {
+  const parsed = splitPolicyRules(content);
+  return {
+    orgId,
+    document: {
+      documentId,
+      title,
+      sourceFile: null,
+      content,
+      model: TEST_EMBEDDING_MODEL,
+      rules: parsed.rules,
+      embeddings: parsed.rules.map((rule) => testEmbedding(rule.content)),
+    },
+  };
+}
+
+const firstDiscountPolicy = [
+  "# Discounts",
+  "",
+  "1. New customers get 10 percent off a first order.",
+  "2. Any larger discount needs a manager's written approval.",
+].join("\n");
+
+describe("policy document writes", () => {
+  it("stores one passage per rule with the document version", async () => {
+    const { client, documents, passages } = documentWriteClient();
+    const { orgId, document } = policyDocumentWrite("company-a", firstDiscountPolicy);
+    const result = await forTenant({ orgId, client }, (tx) => replacePolicyDocument(tx, orgId, document));
+
+    expect(result).toEqual({ documentId: "discounts", title: "Discounts", version: 1, passageCount: 2 });
+    expect(documents.get("company-a:discounts")?.version).toBe(1);
+    expect(passages.get("company-a:discounts")?.map((passage) => passage.line)).toEqual([3, 4]);
+    expect(passages.get("company-a:discounts")?.every((passage) => passage.model === TEST_EMBEDDING_MODEL)).toBe(true);
+  });
+
+  it("replaces the old passages and bumps the version when the text changes", async () => {
+    const { client, passages } = documentWriteClient();
+    const first = policyDocumentWrite("company-a", firstDiscountPolicy);
+    await forTenant({ orgId: first.orgId, client }, (tx) => replacePolicyDocument(tx, first.orgId, first.document));
+
+    const shorter = "# Discounts\n\n1. New customers get 5 percent off a first order.";
+    const second = policyDocumentWrite("company-a", shorter);
+    const result = await forTenant({ orgId: second.orgId, client }, (tx) => replacePolicyDocument(tx, second.orgId, second.document));
+
+    expect(result.version).toBe(2);
+    expect(result.passageCount).toBe(1);
+    expect(passages.get("company-a:discounts")?.map((passage) => passage.content)).toEqual([
+      "New customers get 5 percent off a first order.",
+    ]);
+  });
+
+  it("keeps the version when the same text is written again", async () => {
+    const { client } = documentWriteClient();
+    const first = policyDocumentWrite("company-a", firstDiscountPolicy);
+    await forTenant({ orgId: first.orgId, client }, (tx) => replacePolicyDocument(tx, first.orgId, first.document));
+    const again = await forTenant({ orgId: first.orgId, client }, (tx) => replacePolicyDocument(tx, first.orgId, first.document));
+    expect(again.version).toBe(1);
+    expect(again.passageCount).toBe(2);
+  });
+
+  it("refuses embeddings that do not match the rules before writing anything", async () => {
+    const { client, writes } = documentWriteClient();
+    const { orgId, document } = policyDocumentWrite("company-a", firstDiscountPolicy);
+    await expect(forTenant({ orgId, client }, (tx) =>
+      replacePolicyDocument(tx, orgId, { ...document, embeddings: [document.embeddings[0]!] })))
+      .rejects.toThrow(/does not match/);
+    expect(writes).toEqual([]);
+  });
+
+  it("refuses a vector of the wrong width before writing anything", async () => {
+    const { client, writes } = documentWriteClient();
+    const { orgId, document } = policyDocumentWrite("company-a", firstDiscountPolicy);
+    await expect(forTenant({ orgId, client }, (tx) =>
+      replacePolicyDocument(tx, orgId, { ...document, embeddings: [[0.1, 0.2], document.embeddings[1]!] })))
+      .rejects.toThrow(/1,024|1024/);
+    expect(writes).toEqual([]);
+  });
+
+  it("refuses an oversized document with a clear message", async () => {
+    const { client, writes } = documentWriteClient();
+    const { orgId, document } = policyDocumentWrite("company-a", firstDiscountPolicy);
+    await expect(forTenant({ orgId, client }, (tx) =>
+      replacePolicyDocument(tx, orgId, { ...document, content: "a".repeat(20_001) })))
+      .rejects.toThrow(POLICY_DOCUMENT_TOO_LARGE_MESSAGE);
+    expect(writes).toEqual([]);
+  });
+
+  it("cannot write another company's document even with a guessed ID", async () => {
+    const { client, documents } = documentWriteClient();
+    const companyB = policyDocumentWrite("company-b", "# Discounts\n\n1. Company B gets 15 percent off.");
+    await forTenant({ orgId: companyB.orgId, client }, (tx) =>
+      replacePolicyDocument(tx, companyB.orgId, companyB.document));
+
+    const companyA = policyDocumentWrite("company-a", firstDiscountPolicy);
+    const result = await forTenant({ orgId: companyA.orgId, client }, (tx) =>
+      replacePolicyDocument(tx, companyA.orgId, companyA.document));
+
+    expect(result.version).toBe(1);
+    expect(documents.get("company-a:discounts")?.version).toBe(1);
+    expect(documents.get("company-b:discounts")?.content).toContain("15 percent");
+
+    // A write labelled company B from inside company A's transaction is
+    // refused by row-level security, not silently redirected.
+    await expect(forTenant({ orgId: companyA.orgId, client }, (tx) =>
+      replacePolicyDocument(tx, companyB.orgId, { ...companyB.document, title: "Stolen" })))
+      .rejects.toThrow(/row-level security/);
+    expect(documents.get("company-b:discounts")?.title).toBe("Discounts");
   });
 });

@@ -3,7 +3,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { applyMigrations } from "../scripts/migrate";
 import { configureConnectorLogin, connectorRoleName } from "../scripts/connector-role";
 import { TEST_EMBEDDING_MODEL, testEmbedding } from "../src/embeddings";
-import { findProductsByMeaning, searchPolicyPassages } from "../src/retrieval";
+import { findProductsByMeaning, replacePolicyDocument, searchPolicyPassages } from "../src/retrieval";
 import { forTenant } from "../src/tenant-db";
 
 const companyA = "tenant-a";
@@ -136,6 +136,84 @@ describe("search by meaning under row-level security", () => {
       expect(result.matches[0]).toMatchObject({ sku: "P-101", name: "Packing Tape", category: "Search fixtures" });
       expect(JSON.stringify(result)).not.toContain("confidential");
       expect(JSON.stringify(result)).not.toContain("B-101");
+    } finally {
+      await client.query("RESET ROLE");
+    }
+  });
+});
+
+function testPolicyDocument(documentId: string, title: string, rules: Array<{ line: number; content: string }>) {
+  return {
+    documentId,
+    title,
+    sourceFile: null,
+    content: [`# ${title}`, "", ...rules.map((rule) => `${rule.line}. ${rule.content}`)].join("\n"),
+    model: TEST_EMBEDDING_MODEL,
+    rules,
+    embeddings: rules.map((rule) => testEmbedding(rule.content)),
+  };
+}
+
+describe("policy document writes under row-level security", () => {
+  it("adds a document, then replaces its passages in one transaction", async () => {
+    await client.query(`SET ROLE ${connectorRoleName}`);
+    try {
+      const first = await forTenant({ client, orgId: companyA }, (tx) =>
+        replacePolicyDocument(tx, companyA, testPolicyDocument("handbook", "Handbook", [
+          { line: 3, content: "Representatives greet every customer by name." },
+          { line: 4, content: "Representatives log every call on the same day." },
+        ])));
+      expect(first).toMatchObject({ documentId: "handbook", version: 1, passageCount: 2 });
+
+      const second = await forTenant({ client, orgId: companyA }, (tx) =>
+        replacePolicyDocument(tx, companyA, testPolicyDocument("handbook", "Handbook", [
+          { line: 3, content: "Representatives greet every customer by name." },
+        ])));
+      expect(second).toMatchObject({ version: 2, passageCount: 1 });
+
+      const rows = await forTenant({ client, orgId: companyA }, (tx) =>
+        tx.query<{ line: number; content: string; embedding_model: string }>(
+          `SELECT line, content, embedding_model
+             FROM public.policy_passages
+            WHERE org_id = $1 AND document_id = $2
+            ORDER BY line`,
+          [companyA, "handbook"],
+        ));
+      expect(rows.rows).toEqual([{
+        line: 3,
+        content: "Representatives greet every customer by name.",
+        embedding_model: TEST_EMBEDDING_MODEL,
+      }]);
+    } finally {
+      await client.query("RESET ROLE");
+    }
+  });
+
+  it("keeps the same document ID separate for each company", async () => {
+    await client.query(`SET ROLE ${connectorRoleName}`);
+    try {
+      await forTenant({ client, orgId: companyA }, (tx) =>
+        replacePolicyDocument(tx, companyA, testPolicyDocument("handbook", "Handbook", [
+          { line: 3, content: "Company A representatives greet every customer by name." },
+        ])));
+      await forTenant({ client, orgId: companyB }, (tx) =>
+        replacePolicyDocument(tx, companyB, testPolicyDocument("handbook", "Handbook", [
+          { line: 3, content: "Company B representatives ask for a purchase order first." },
+        ])));
+
+      const aRows = await forTenant({ client, orgId: companyA }, (tx) =>
+        tx.query<{ content: string }>(
+          "SELECT content FROM public.policy_passages WHERE org_id = $1 AND document_id = $2",
+          [companyA, "handbook"],
+        ));
+      const bRows = await forTenant({ client, orgId: companyB }, (tx) =>
+        tx.query<{ content: string }>(
+          "SELECT content FROM public.policy_passages WHERE org_id = $1 AND document_id = $2",
+          [companyB, "handbook"],
+        ));
+
+      expect(aRows.rows.map((row) => row.content)).toEqual(["Company A representatives greet every customer by name."]);
+      expect(bRows.rows.map((row) => row.content)).toEqual(["Company B representatives ask for a purchase order first."]);
     } finally {
       await client.query("RESET ROLE");
     }

@@ -8,6 +8,13 @@ export type PolicyRule = {
   content: string;
 };
 
+export type ReplacePolicyDocumentResult = {
+  documentId: string;
+  title: string;
+  version: number;
+  passageCount: number;
+};
+
 export type ParsedPolicy = {
   title: string;
   rules: PolicyRule[];
@@ -16,6 +23,8 @@ export type ParsedPolicy = {
 const MAX_DOCUMENT_CHARACTERS = 20_000;
 const MAX_RULES = 200;
 const MAX_RULE_CHARACTERS = 4_000;
+
+export const POLICY_DOCUMENT_MAX_CHARACTERS = MAX_DOCUMENT_CHARACTERS;
 
 /**
  * Split a policy document into one passage per numbered rule.
@@ -130,6 +139,76 @@ export type ProductSearch = {
 
 export const PRODUCT_EMPTY_MESSAGE =
   "No product description matched this search closely enough. Tell the user nothing in the catalog matches, and suggest describing the product differently.";
+
+export const POLICY_DOCUMENT_TOO_LARGE_MESSAGE = `The policy document is too large; keep it to ${MAX_DOCUMENT_CHARACTERS} characters or fewer.`;
+
+export type PolicyDocumentWrite = {
+  documentId: string;
+  title: string;
+  /** The fixture path when a script wrote the document, or null from the MCP tool. */
+  sourceFile: string | null;
+  content: string;
+  /** The embedding model that made every vector below. */
+  model: string;
+  rules: PolicyRule[];
+  /** One vector per rule, in the same order, made before the transaction opened. */
+  embeddings: number[][];
+};
+
+/**
+ * Replace one company's policy document and its passages inside the caller's
+ * tenant transaction. The old passages are deleted in the same transaction, so
+ * a failed write never leaves half a document behind. The version only moves
+ * when the text changes, which keeps a repeated identical write idempotent.
+ */
+export async function replacePolicyDocument(
+  client: Client,
+  orgId: string,
+  document: PolicyDocumentWrite,
+): Promise<ReplacePolicyDocumentResult> {
+  const { documentId, title, sourceFile, content, model, rules, embeddings } = document;
+  if (content.length > MAX_DOCUMENT_CHARACTERS) throw new RangeError(POLICY_DOCUMENT_TOO_LARGE_MESSAGE);
+  if (rules.length === 0) {
+    throw new RangeError("No numbered rules found. Start each rule with '1.', '2.' and so on.");
+  }
+  if (rules.length !== embeddings.length) {
+    throw new Error("The number of embedded rules does not match the number of rules in the document.");
+  }
+  // Validate every vector before the first write; a bad one would otherwise
+  // fail halfway through the passage inserts.
+  const literals = embeddings.map((vector) => vectorLiteral(vector, model));
+
+  const saved = await client.query<{ version: number }>(
+    `INSERT INTO public.policy_documents AS d
+       (org_id, document_id, title, source_file, content, version, updated_at)
+     VALUES ($1, $2, $3, $4, $5, 1, now())
+     ON CONFLICT (org_id, document_id) DO UPDATE SET
+       title = EXCLUDED.title,
+       source_file = EXCLUDED.source_file,
+       version = d.version + CASE WHEN d.content IS DISTINCT FROM EXCLUDED.content THEN 1 ELSE 0 END,
+       updated_at = CASE WHEN d.content IS DISTINCT FROM EXCLUDED.content THEN now() ELSE d.updated_at END,
+       content = EXCLUDED.content
+     RETURNING d.version`,
+    [orgId, documentId, title, sourceFile, content],
+  );
+  const version = saved.rows[0]?.version;
+  if (!version) throw new Error(`The document ${documentId} was not saved.`);
+
+  await client.query(
+    "DELETE FROM public.policy_passages WHERE org_id = $1 AND document_id = $2",
+    [orgId, documentId],
+  );
+  for (const [index, rule] of rules.entries()) {
+    await client.query(
+      `INSERT INTO public.policy_passages
+         (org_id, document_id, line, content, embedding, embedding_model, updated_at)
+       VALUES ($1, $2, $3, $4, $5::vector, $6, now())`,
+      [orgId, documentId, rule.line, rule.content, literals[index], model],
+    );
+  }
+
+  return { documentId, title, version, passageCount: rules.length };
+}
 
 function vectorLiteral(vector: number[], model: string): string {
   if (vector.length !== EMBEDDING_DIMENSIONS) {
