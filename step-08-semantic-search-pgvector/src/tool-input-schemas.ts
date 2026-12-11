@@ -42,4 +42,14 @@ export const toolInputSchemas = {
   }).strict(),
   invite_member: z.object({ email: z.email().max(320) }).strict(),
   remove_member: z.object({ email: z.email().max(320) }).strict(),
+  search_sales_policy: z.object({
+    query: z.string().trim().min(3).max(500)
+      .describe("The user's question in their own words, for example \"Can a new customer get 20 percent off?\""),
+  }).strict(),
+  find_products: z.object({
+    query: z.string().trim().min(2).max(500)
+      .describe("What the user wants, in their own words, for example \"something to keep drinks cold\""),
+    limit: z.number().int().min(1).max(10).default(5)
+      .describe("How many products to return; defaults to 5"),
+  }).strict(),
 };

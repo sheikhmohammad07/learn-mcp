@@ -115,7 +115,14 @@ async function callMcp(method: string, params: Record<string, unknown> = {}) {
   const text = await response.text();
   const dataLine = text.split("\n").find((line) => line.startsWith("data:"));
   const payload = dataLine ? dataLine.slice("data:".length).trim() : text;
-  return { response, text, payload: JSON.parse(payload) as { result?: { resources?: unknown[]; prompts?: unknown[] }; error?: { message?: string } } };
+  return { response, text, payload: JSON.parse(payload) as {
+    result?: {
+      resources?: unknown[];
+      prompts?: unknown[];
+      tools?: Array<{ name: string; annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean } }>;
+    };
+    error?: { message?: string };
+  } };
 }
 
 describe("Step 08 cross-tenant matrix", () => {
@@ -157,6 +164,8 @@ describe("Step 08 cross-tenant matrix", () => {
       update_company_settings: { currency: "USD", fiscalYearStartMonth: 1, salesThreshold: 100 },
       invite_member: { email: "new@example.test" },
       remove_member: { email: "member@example.test" },
+      search_sales_policy: { query: "discount for a new customer" },
+      find_products: { query: "packing tape", limit: 5 },
     };
     expect(Object.keys(toolInputSchemas).sort()).toEqual(Object.keys(validInputs).sort());
     for (const [toolName, schema] of Object.entries(toolInputSchemas)) {
@@ -196,6 +205,17 @@ describe("Step 08 cross-tenant matrix", () => {
       expect(result.response.status, result.text).toBe(404);
       expect(result.payload.error?.message).toBe("Method not found");
       expect(result.text).not.toContain("B secret customer");
+    }
+  });
+
+  it("lists the search-by-meaning tools as read-only", async () => {
+    const result = await callMcp("tools/list");
+    const tools = result.payload.result?.tools ?? [];
+    for (const name of ["search_sales_policy", "find_products"]) {
+      const tool = tools.find((entry) => entry.name === name);
+      expect(tool, `${name} is not registered`).toBeDefined();
+      expect(tool?.annotations?.readOnlyHint).toBe(true);
+      expect(tool?.annotations?.destructiveHint).toBe(false);
     }
   });
 

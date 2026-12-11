@@ -9,7 +9,17 @@ import {
   TEST_EMBEDDING_MODEL,
   testEmbedding,
 } from "../src/embeddings";
-import { splitPolicyRules } from "../src/retrieval";
+import {
+  findProductsByMeaning,
+  POLICY_ABSTAIN_MESSAGE,
+  POLICY_RESULT_LIMIT,
+  policySimilarityThreshold,
+  PRODUCT_EMPTY_MESSAGE,
+  productSimilarityThreshold,
+  searchPolicyPassages,
+  splitPolicyRules,
+} from "../src/retrieval";
+import { forTenant } from "../src/tenant-db";
 
 function vector(slot = 0): number[] {
   return Array.from({ length: EMBEDDING_DIMENSIONS }, (_, index) => (index === slot ? 1 : 0));
@@ -135,5 +145,219 @@ describe("policy splitting", () => {
 
   it("rejects a single rule over 4,000 characters and names its line", () => {
     expect(() => splitPolicyRules(`# Long\n\n1. ${"a".repeat(4_001)}`)).toThrow(/line 3/);
+  });
+});
+
+describe("similarity thresholds", () => {
+  it("keeps a separate, visible threshold for each model", () => {
+    expect(policySimilarityThreshold(TEST_EMBEDDING_MODEL)).toBe(0.3);
+    expect(policySimilarityThreshold(REAL_EMBEDDING_MODEL)).toBe(0.5);
+    expect(productSimilarityThreshold(TEST_EMBEDDING_MODEL)).toBe(0.15);
+    expect(productSimilarityThreshold(REAL_EMBEDDING_MODEL)).toBe(0.35);
+  });
+
+  it("refuses a model it has no threshold for instead of guessing one", () => {
+    expect(() => policySimilarityThreshold("someone-elses-model")).toThrow(/threshold/);
+    expect(() => productSimilarityThreshold("someone-elses-model")).toThrow(/threshold/);
+  });
+});
+
+// A tiny database that applies the same filters the real SQL does, including
+// row-level security, so a wrong company or model parameter is caught.
+type StoredPassage = {
+  orgId: string;
+  documentId: string;
+  title: string;
+  line: number;
+  content: string;
+  model: string;
+  embedding: number[];
+};
+
+function passageSearchClient(passages: StoredPassage[]) {
+  let tenant: string | null = null;
+  const queries: Array<{ sql: string; values: unknown[] }> = [];
+  const client = {
+    async query(sql: string, values: unknown[] = []) {
+      queries.push({ sql, values });
+      if (sql.includes("set_config('app.tenant_id'")) {
+        tenant = String(values[0]);
+        return { rows: [], rowCount: 0 };
+      }
+      if (/from\s+public\.policy_passages/i.test(sql)) {
+        const [orgId, literal, model, threshold] = values as [string, string, string, number];
+        const vector = JSON.parse(literal) as number[];
+        const rows = passages
+          .filter((passage) => passage.orgId === tenant && passage.orgId === orgId && passage.model === model)
+          .map((passage) => ({ ...passage, similarity: cosineSimilarity(vector, passage.embedding) }))
+          .filter((passage) => passage.similarity >= threshold)
+          .sort((left, right) => right.similarity - left.similarity)
+          .slice(0, POLICY_RESULT_LIMIT)
+          .map((passage) => ({
+            document_id: passage.documentId,
+            title: passage.title,
+            line: passage.line,
+            content: passage.content,
+            similarity: passage.similarity,
+          }));
+        return { rows, rowCount: rows.length };
+      }
+      return { rows: [], rowCount: 0 };
+    },
+  };
+  return { client: client as never, queries };
+}
+
+const companyAPassages: StoredPassage[] = [
+  {
+    orgId: "company-a", documentId: "discounts", title: "Discounts", line: 1,
+    content: "New customers get 10 percent off a first order.",
+    model: TEST_EMBEDDING_MODEL, embedding: testEmbedding("New customers get 10 percent off a first order."),
+  },
+  {
+    orgId: "company-b", documentId: "discounts", title: "Discounts", line: 2,
+    content: "New customers get 15 percent off a first order.",
+    model: TEST_EMBEDDING_MODEL, embedding: testEmbedding("New customers get 15 percent off a first order."),
+  },
+  {
+    orgId: "company-a", documentId: "returns", title: "Returns", line: 1,
+    content: "Returns are accepted within 30 days.",
+    model: REAL_EMBEDDING_MODEL, embedding: testEmbedding("Returns are accepted within 30 days."),
+  },
+];
+
+describe("policy search", () => {
+  it("returns only the signed-in company's passages, with a document, line and similarity", async () => {
+    const { client, queries } = passageSearchClient(companyAPassages);
+    const result = await forTenant({ orgId: "company-a", client }, (tx) =>
+      searchPolicyPassages(
+        tx,
+        "company-a",
+        testEmbedding("Can a new customer get a discount on a first order?"),
+        TEST_EMBEDDING_MODEL,
+      ));
+
+    expect(result.abstained).toBe(false);
+    expect(result.passages).toHaveLength(1);
+    expect(result.passages[0]).toMatchObject({ documentId: "discounts", title: "Discounts", line: 1 });
+    expect(result.passages[0]?.content).toBe("New customers get 10 percent off a first order.");
+    expect(result.passages[0]?.similarity).toBeGreaterThan(0.5);
+    expect(JSON.stringify(result)).not.toContain("15 percent");
+    expect(JSON.stringify(result)).not.toContain("Returns are accepted");
+
+    const search = queries.find(({ sql }) => /from\s+public\.policy_passages/i.test(sql));
+    expect(search?.sql).toMatch(/p\.org_id = \$1/);
+    expect(search?.sql).toMatch(/p\.embedding_model = \$3/);
+    expect(search?.sql).toMatch(/LIMIT 3/);
+    expect(search?.values.slice(0, 4)).toEqual(["company-a", expect.any(String), TEST_EMBEDDING_MODEL, 0.3]);
+  });
+
+  it("abstains when nothing reaches the threshold", async () => {
+    const { client } = passageSearchClient(companyAPassages);
+    const result = await forTenant({ orgId: "company-a", client }, (tx) =>
+      searchPolicyPassages(tx, "company-a", testEmbedding("What is the capital of France?"), TEST_EMBEDDING_MODEL));
+
+    expect(result.abstained).toBe(true);
+    expect(result.passages).toEqual([]);
+    expect(result.message).toBe(POLICY_ABSTAIN_MESSAGE);
+    expect(result.message).toMatch(/do not cover/);
+  });
+
+  it("returns at most three passages", async () => {
+    const many = Array.from({ length: 5 }, (_, index): StoredPassage => ({
+      orgId: "company-a", documentId: "discounts", title: "Discounts", line: index + 1,
+      content: "New customers get 10 percent off a first order.",
+      model: TEST_EMBEDDING_MODEL, embedding: testEmbedding("New customers get 10 percent off a first order."),
+    }));
+    const { client } = passageSearchClient(many);
+    const result = await forTenant({ orgId: "company-a", client }, (tx) =>
+      searchPolicyPassages(tx, "company-a", testEmbedding("discount for a new customer"), TEST_EMBEDDING_MODEL));
+    expect(result.passages).toHaveLength(POLICY_RESULT_LIMIT);
+  });
+
+  it("refuses a vector of the wrong width before it reaches the database", async () => {
+    const { client } = passageSearchClient(companyAPassages);
+    await expect(forTenant({ orgId: "company-a", client }, (tx) =>
+      searchPolicyPassages(tx, "company-a", [0.1, 0.2], TEST_EMBEDDING_MODEL)))
+      .rejects.toThrow(/1,024|1024/);
+  });
+});
+
+type StoredProduct = {
+  orgId: string;
+  productId: string;
+  sku: string;
+  name: string;
+  price: string;
+  category: string;
+  description: string;
+  model: string;
+  embedding: number[];
+};
+
+function productSearchClient(products: StoredProduct[]) {
+  let tenant: string | null = null;
+  const client = {
+    async query(sql: string, values: unknown[] = []) {
+      if (sql.includes("set_config('app.tenant_id'")) {
+        tenant = String(values[0]);
+        return { rows: [], rowCount: 0 };
+      }
+      if (/from\s+public\.products/i.test(sql)) {
+        const [orgId, literal, model, threshold, limit] = values as [string, string, string, number, number];
+        const vector = JSON.parse(literal) as number[];
+        const rows = products
+          .filter((product) => product.orgId === tenant && product.orgId === orgId && product.model === model)
+          .map((product) => ({ ...product, similarity: cosineSimilarity(vector, product.embedding) }))
+          .filter((product) => product.similarity >= threshold)
+          .sort((left, right) => right.similarity - left.similarity)
+          .slice(0, limit)
+          .map((product) => ({
+            product_id: product.productId,
+            product_sku: product.sku,
+            product_name: product.name,
+            list_price: product.price,
+            category_name: product.category,
+            description: product.description,
+            similarity: product.similarity,
+          }));
+        return { rows, rowCount: rows.length };
+      }
+      return { rows: [], rowCount: 0 };
+    },
+  };
+  return client as never;
+}
+
+const catalog: StoredProduct[] = [
+  {
+    orgId: "company-a", productId: "11", sku: "P-101", name: "Packing Tape", price: "4.50", category: "Shipping",
+    description: "General-purpose packing tape for sealing cartons and wrapping pallets.",
+    model: TEST_EMBEDDING_MODEL, embedding: testEmbedding("General-purpose packing tape for sealing cartons and wrapping pallets."),
+  },
+  {
+    orgId: "company-b", productId: "22", sku: "B-101", name: "Secret Tape", price: "99.00", category: "Shipping",
+    description: "Company B confidential adhesive tape for internal use only.",
+    model: TEST_EMBEDDING_MODEL, embedding: testEmbedding("Company B confidential adhesive tape for internal use only."),
+  },
+];
+
+describe("product search", () => {
+  it("returns this company's products by description and never another company's", async () => {
+    const client = productSearchClient(catalog);
+    const result = await forTenant({ orgId: "company-a", client }, (tx) =>
+      findProductsByMeaning(tx, "company-a", testEmbedding("confidential adhesive tape"), TEST_EMBEDDING_MODEL));
+
+    expect(result.matches.map((match) => match.sku)).toEqual(["P-101"]);
+    expect(JSON.stringify(result)).not.toContain("confidential");
+    expect(result.matches[0]).toMatchObject({ name: "Packing Tape", price: "4.50", category: "Shipping" });
+  });
+
+  it("says so when nothing in the catalog matches", async () => {
+    const client = productSearchClient(catalog);
+    const result = await forTenant({ orgId: "company-a", client }, (tx) =>
+      findProductsByMeaning(tx, "company-a", testEmbedding("weather forecast"), TEST_EMBEDDING_MODEL));
+    expect(result.matches).toEqual([]);
+    expect(result.message).toBe(PRODUCT_EMPTY_MESSAGE);
   });
 });

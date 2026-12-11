@@ -29,6 +29,14 @@ export type Embedder = {
   embed(texts: string[]): Promise<number[][]>;
 };
 
+/** A model problem the caller may explain to the user; never a crash page. */
+export class EmbeddingError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "EmbeddingError";
+  }
+}
+
 /**
  * Call a Workers AI text-embedding model and refuse anything that is not
  * exactly 1,024 finite numbers per text. A short vector silently breaks the
@@ -53,31 +61,31 @@ export async function embedTexts(
 
 function readEmbeddings(response: unknown, expected: number, model: string): number[][] {
   if (!response || typeof response !== "object" || !("data" in response)) {
-    throw new Error(`The embedding model ${model} returned no data. Check the AI binding and model name.`);
+    throw new EmbeddingError(`The embedding model ${model} returned no data. Check the AI binding and model name.`);
   }
   const { data, shape } = response as { data?: unknown; shape?: unknown };
   if (!Array.isArray(data)) {
-    throw new Error(`The embedding model ${model} did not return a list of vectors.`);
+    throw new EmbeddingError(`The embedding model ${model} did not return a list of vectors.`);
   }
   if (data.length !== expected) {
-    throw new Error(`The embedding model ${model} returned ${data.length} vectors for ${expected} texts.`);
+    throw new EmbeddingError(`The embedding model ${model} returned ${data.length} vectors for ${expected} texts.`);
   }
   if (shape !== undefined && (!Array.isArray(shape) || shape[0] !== expected || shape[1] !== EMBEDDING_DIMENSIONS)) {
-    throw new Error(`The embedding model ${model} reported an unexpected shape; it must be [${expected}, ${EMBEDDING_DIMENSIONS}].`);
+    throw new EmbeddingError(`The embedding model ${model} reported an unexpected shape; it must be [${expected}, ${EMBEDDING_DIMENSIONS}].`);
   }
 
   return data.map((vector, index) => {
     if (!Array.isArray(vector)) {
-      throw new Error(`The embedding model ${model} returned a non-vector value for text ${index + 1}.`);
+      throw new EmbeddingError(`The embedding model ${model} returned a non-vector value for text ${index + 1}.`);
     }
     if (vector.length !== EMBEDDING_DIMENSIONS) {
-      throw new Error(
+      throw new EmbeddingError(
         `The embedding model ${model} returned ${vector.length} numbers for text ${index + 1}; ` +
         `it must return exactly ${EMBEDDING_DIMENSIONS}. Check the model and the vector column width.`,
       );
     }
     if (!vector.every((value) => typeof value === "number" && Number.isFinite(value))) {
-      throw new Error(`The embedding model ${model} returned a non-finite number for text ${index + 1}.`);
+      throw new EmbeddingError(`The embedding model ${model} returned a non-finite number for text ${index + 1}.`);
     }
     return vector as number[];
   });
@@ -90,7 +98,7 @@ function readEmbeddings(response: unknown, expected: number, model: string): num
 export function createEmbedder(runner: EmbeddingModelRunner | undefined, selection: string | undefined): Embedder {
   const choice = (selection ?? "bge-m3").trim().toLowerCase();
   if (choice === "bge-m3") {
-    if (!runner) throw new Error("The AI binding is required to embed with bge-m3.");
+    if (!runner) throw new EmbeddingError("The AI binding is required to embed with bge-m3.");
     return {
       model: REAL_EMBEDDING_MODEL,
       embed: (texts) => embedTexts(runner, texts, REAL_EMBEDDING_MODEL),
@@ -102,7 +110,7 @@ export function createEmbedder(runner: EmbeddingModelRunner | undefined, selecti
       embed: async (texts) => texts.map(testEmbedding),
     };
   }
-  throw new Error(`Unsupported EMBEDDINGS value "${selection}". Use "bge-m3" or "test".`);
+  throw new EmbeddingError(`Unsupported EMBEDDINGS value "${selection}". Use "bge-m3" or "test".`);
 }
 
 /** Cosine similarity of two vectors: 1 is the same direction, 0 is unrelated. */
@@ -142,6 +150,18 @@ const testSynonyms: Readonly<Record<string, string>> = {
   shipped: "shipping",
 };
 
+// Function words carry no meaning for matching. In a bag-of-words test
+// embedder they would make every text look slightly related, which is the
+// opposite of the abstaining a real model should do.
+const testStopWords = new Set([
+  "a", "an", "and", "are", "as", "at", "be", "been", "but", "by", "can",
+  "could", "do", "does", "for", "from", "get", "gets", "got", "has", "have",
+  "how", "i", "if", "in", "into", "is", "it", "its", "may", "must", "of", "on",
+  "or", "our", "should", "so", "than", "that", "the", "their", "them", "then",
+  "there", "these", "they", "this", "those", "to", "was", "we", "were", "what",
+  "when", "where", "which", "who", "why", "will", "with", "would", "you", "your",
+]);
+
 /**
  * A deterministic offline embedding: lowercase, expand a few synonyms, trim
  * plurals, hash each token into 1,024 slots and normalise. The same text always
@@ -179,8 +199,9 @@ function tokenizeForTest(text: string): string[] {
 
   const tokens: string[] = [];
   for (const word of words) {
+    if (testStopWords.has(word)) continue;
     const synonym = testSynonyms[word];
-    if (synonym) tokens.push(...synonym.split(" ").map(stemForTest));
+    if (synonym) tokens.push(...synonym.split(" ").filter((part) => !testStopWords.has(part)).map(stemForTest));
     else tokens.push(stemForTest(word));
   }
   return tokens;

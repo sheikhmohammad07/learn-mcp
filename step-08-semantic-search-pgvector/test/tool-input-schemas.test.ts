@@ -15,6 +15,8 @@ const validInputs: Record<keyof typeof toolInputSchemas, Record<string, unknown>
   update_company_settings: { currency: "USD", fiscalYearStartMonth: 1, salesThreshold: 1000 },
   invite_member: { email: "member@example.com" },
   remove_member: { email: "member@example.com" },
+  search_sales_policy: { query: "Can a new customer get a discount?" },
+  find_products: { query: "packing tape", limit: 5 },
 };
 
 describe("tool tenant identity inputs", () => {

@@ -18,6 +18,8 @@ import { withTenantDatabase } from "./tenant-db";
 import { answerBusinessQuestion, businessQuestions, compareSalesDesigns, createOrder, describeSalesSchema, getSalesSummary, listOrders } from "./sales";
 import { companySettingsSchema, defaultCompanySettings, getCompanySettings, saveCompanySettings, type CompanySettings } from "./company-settings";
 import { inviteCompanyMember, listMyCompanies, removeCompanyMember, requireCompanyAdmin, TenantToolError, type OrganizationManagementAdapter } from "./company-management";
+import { createEmbedder, EmbeddingError } from "./embeddings";
+import { findProductsByMeaning, searchPolicyPassages } from "./retrieval";
 
 const rowSchema = z.record(z.string(), z.unknown());
 
@@ -73,6 +75,12 @@ function tenantOperationErrorResult(error: unknown) {
   return errorResult("The company operation could not be completed. Check the server configuration and try again.");
 }
 
+function retrievalErrorResult(error: unknown) {
+  if (error instanceof RangeError || error instanceof EmbeddingError) return errorResult(error.message);
+  console.error("Search by meaning failed.");
+  return errorResult("The search could not be completed. Check the AI binding and database connection, then try again.");
+}
+
 async function loadCompanySettings(tenant: TenantContext): Promise<CompanySettings> {
   return withTenantDatabase(tenant, env, async (client) => {
     const result = await client.query<{
@@ -121,6 +129,13 @@ async function persistCompanySettings(tenant: TenantContext, settings: CompanySe
       salesThreshold: Number(row.sales_threshold),
     });
   });
+}
+
+async function questionVector(question: string): Promise<{ model: string; vector: number[] }> {
+  const embedder = createEmbedder(env.AI, env.EMBEDDINGS);
+  const [vector] = await embedder.embed([question]);
+  if (!vector) throw new RangeError("The question could not be embedded.");
+  return { model: embedder.model, vector };
 }
 
 function createServer(tenant: TenantContext): McpServer {
@@ -250,6 +265,87 @@ function createServer(tenant: TenantContext): McpServer {
         };
       } catch (error) {
         return databaseErrorResult(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    "search_sales_policy",
+    {
+      title: "Search sales policies",
+      description: "Search the signed-in company's sales policies by meaning and return the three closest passages with their document, line and similarity. When abstained is true, no passage was close enough: tell the user plainly that the company's policies do not cover the question, and do not guess. Cite the document and line of every passage you use.",
+      inputSchema: toolInputSchemas.search_sales_policy,
+      outputSchema: z.object({
+        abstained: z.boolean(),
+        passages: z.array(z.object({
+          documentId: z.string(),
+          title: z.string(),
+          line: z.number().int(),
+          content: z.string(),
+          similarity: z.number(),
+        })),
+        message: z.string(),
+      }),
+      annotations: { title: "Search sales policies", readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+    },
+    async ({ query }) => {
+      try {
+        // Embedding is a network call; do it before the tenant transaction so
+        // no database connection waits on the model.
+        const { model, vector } = await questionVector(query);
+        const result = await withTenantDatabase(tenant, env, (client) =>
+          searchPolicyPassages(client, tenant.orgId, vector, model));
+        const text = result.abstained
+          ? result.message
+          : `${result.message}\n${result.passages.map((passage) =>
+              `- ${passage.title}, line ${passage.line} (similarity ${passage.similarity.toFixed(2)}): ${passage.content}`,
+            ).join("\n")}`;
+        return {
+          content: [{ type: "text" as const, text }],
+          structuredContent: result,
+        };
+      } catch (error) {
+        return retrievalErrorResult(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    "find_products",
+    {
+      title: "Find products by meaning",
+      description: "Find products in the signed-in company's catalog by meaning, matching the request against each product's description. Returns SKU, name, price, category and similarity. Mention the SKU or name of every product you recommend; when matches is empty, say that nothing in the catalog matches.",
+      inputSchema: toolInputSchemas.find_products,
+      outputSchema: z.object({
+        matches: z.array(z.object({
+          productId: z.string(),
+          sku: z.string(),
+          name: z.string(),
+          price: z.string(),
+          category: z.string(),
+          description: z.string(),
+          similarity: z.number(),
+        })),
+        message: z.string(),
+      }),
+      annotations: { title: "Find products by meaning", readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+    },
+    async ({ query, limit }) => {
+      try {
+        const { model, vector } = await questionVector(query);
+        const result = await withTenantDatabase(tenant, env, (client) =>
+          findProductsByMeaning(client, tenant.orgId, vector, model, limit));
+        const text = result.matches.length === 0
+          ? result.message
+          : `${result.message}\n${result.matches.map((product) =>
+              `- ${product.name} (${product.sku}), ${product.price} (similarity ${product.similarity.toFixed(2)}): ${product.description}`,
+            ).join("\n")}`;
+        return {
+          content: [{ type: "text" as const, text }],
+          structuredContent: result,
+        };
+      } catch (error) {
+        return retrievalErrorResult(error);
       }
     },
   );

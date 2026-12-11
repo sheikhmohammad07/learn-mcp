@@ -1,3 +1,6 @@
+import type { Client } from "pg";
+import { EMBEDDING_DIMENSIONS, REAL_EMBEDDING_MODEL, TEST_EMBEDDING_MODEL } from "./embeddings";
+
 /** A citation points at a physical line in the source document. */
 export type PolicyRule = {
   /** The 1-based line in the source text, so "Discounts, line 4" can be checked. */
@@ -60,4 +63,195 @@ export function splitPolicyRules(source: string): ParsedPolicy {
   }
 
   return { title, rules };
+}
+
+/** How many policy passages one search returns. */
+export const POLICY_RESULT_LIMIT = 3;
+
+const POLICY_SIMILARITY_THRESHOLDS: Readonly<Record<string, number>> = {
+  [REAL_EMBEDDING_MODEL]: 0.5,
+  [TEST_EMBEDDING_MODEL]: 0.3,
+};
+
+const PRODUCT_SIMILARITY_THRESHOLDS: Readonly<Record<string, number>> = {
+  [REAL_EMBEDDING_MODEL]: 0.35,
+  [TEST_EMBEDDING_MODEL]: 0.15,
+};
+
+/**
+ * The lowest cosine similarity that still counts as an answer, per model.
+ * A different model places meaning differently, so it needs its own number;
+ * step 08's eval question set tunes these two values side by side.
+ */
+export function policySimilarityThreshold(model: string): number {
+  const threshold = POLICY_SIMILARITY_THRESHOLDS[model];
+  if (threshold === undefined) throw new RangeError(`No policy threshold is configured for the embedding model ${model}.`);
+  return threshold;
+}
+
+export function productSimilarityThreshold(model: string): number {
+  const threshold = PRODUCT_SIMILARITY_THRESHOLDS[model];
+  if (threshold === undefined) throw new RangeError(`No product threshold is configured for the embedding model ${model}.`);
+  return threshold;
+}
+
+export type PolicyPassageMatch = {
+  documentId: string;
+  title: string;
+  line: number;
+  content: string;
+  similarity: number;
+};
+
+export type PolicySearch = {
+  /** True when nothing was close enough to answer, so the model must say so. */
+  abstained: boolean;
+  passages: PolicyPassageMatch[];
+  message: string;
+};
+
+export const POLICY_ABSTAIN_MESSAGE =
+  "No policy passage matched this question closely enough. Tell the user the company's policies do not cover it, and do not guess or use general knowledge.";
+
+export type ProductMatch = {
+  productId: string;
+  sku: string;
+  name: string;
+  price: string;
+  category: string;
+  description: string;
+  similarity: number;
+};
+
+export type ProductSearch = {
+  matches: ProductMatch[];
+  message: string;
+};
+
+export const PRODUCT_EMPTY_MESSAGE =
+  "No product description matched this search closely enough. Tell the user nothing in the catalog matches, and suggest describing the product differently.";
+
+function vectorLiteral(vector: number[], model: string): string {
+  if (vector.length !== EMBEDDING_DIMENSIONS) {
+    throw new RangeError(`${model} vectors have ${EMBEDDING_DIMENSIONS} numbers; received ${vector.length}.`);
+  }
+  if (!vector.every((value) => typeof value === "number" && Number.isFinite(value))) {
+    throw new RangeError(`${model} vectors must contain only finite numbers.`);
+  }
+  return JSON.stringify(vector);
+}
+
+function similarityOf(value: unknown): number {
+  const similarity = Number(value);
+  if (!Number.isFinite(similarity)) throw new Error("The search returned an invalid similarity score.");
+  // Four places are enough to compare and display; keep the JSON small.
+  return Math.round(similarity * 10_000) / 10_000;
+}
+
+/**
+ * Find the nearest policy passages for one company.
+ *
+ * The caller must pass a client already inside `forTenant`, so the company is
+ * set for row-level security, and the vector was made outside the transaction.
+ * `org_id` is repeated in the WHERE clause as a second, visible scope. The
+ * model filter is not optional: vectors from two models cannot be compared.
+ */
+export async function searchPolicyPassages(
+  client: Client,
+  orgId: string,
+  questionVector: number[],
+  model: string,
+): Promise<PolicySearch> {
+  const result = await client.query<{
+    document_id: string;
+    title: string;
+    line: number;
+    content: string;
+    similarity: number;
+  }>(
+    `SELECT p.document_id, d.title, p.line, p.content,
+            1 - (p.embedding <=> $2::vector) AS similarity
+       FROM public.policy_passages p
+       JOIN public.policy_documents d
+         ON d.org_id = p.org_id AND d.document_id = p.document_id
+      WHERE p.org_id = $1
+        AND p.embedding_model = $3
+        AND 1 - (p.embedding <=> $2::vector) >= $4
+      ORDER BY p.embedding <=> $2::vector
+      LIMIT ${POLICY_RESULT_LIMIT}`,
+    [orgId, vectorLiteral(questionVector, model), model, policySimilarityThreshold(model)],
+  );
+
+  const passages = result.rows.map((row) => ({
+    documentId: row.document_id,
+    title: row.title,
+    line: Number(row.line),
+    content: row.content,
+    similarity: similarityOf(row.similarity),
+  }));
+  if (passages.length === 0) {
+    return { abstained: true, passages: [], message: POLICY_ABSTAIN_MESSAGE };
+  }
+  return {
+    abstained: false,
+    passages,
+    message: `Found ${passages.length} policy passage${passages.length === 1 ? "" : "s"}. Cite the document and line of every passage you use.`,
+  };
+}
+
+/**
+ * Find products by meaning in one company's catalog. Passages and questions
+ * use the same model, and a product without a description of that model is
+ * never compared.
+ */
+export async function findProductsByMeaning(
+  client: Client,
+  orgId: string,
+  questionVector: number[],
+  model: string,
+  limit = 5,
+): Promise<ProductSearch> {
+  if (!Number.isInteger(limit) || limit < 1 || limit > 10) {
+    throw new RangeError("Ask for between 1 and 10 products.");
+  }
+
+  const result = await client.query<{
+    product_id: string;
+    product_sku: string;
+    product_name: string;
+    list_price: string;
+    category_name: string;
+    description: string;
+    similarity: number;
+  }>(
+    `SELECT p.product_id::text AS product_id, p.product_sku, p.product_name,
+            p.list_price::numeric(12,2)::text AS list_price, c.category_name,
+            p.description,
+            1 - (p.description_embedding <=> $2::vector) AS similarity
+       FROM public.products p
+       JOIN public.categories c USING (org_id, category_id)
+      WHERE p.org_id = $1
+        AND p.description_embedding IS NOT NULL
+        AND p.description_embedding_model = $3
+        AND 1 - (p.description_embedding <=> $2::vector) >= $4
+      ORDER BY p.description_embedding <=> $2::vector
+      LIMIT $5`,
+    [orgId, vectorLiteral(questionVector, model), model, productSimilarityThreshold(model), limit],
+  );
+
+  const matches = result.rows.map((row) => ({
+    productId: row.product_id,
+    sku: row.product_sku,
+    name: row.product_name,
+    price: row.list_price,
+    category: row.category_name,
+    description: row.description,
+    similarity: similarityOf(row.similarity),
+  }));
+  return {
+    matches,
+    message: matches.length === 0
+      ? PRODUCT_EMPTY_MESSAGE
+      : `Found ${matches.length} product${matches.length === 1 ? "" : "s"}. Mention the SKU or name of every product you recommend.`,
+  };
 }
