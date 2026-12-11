@@ -41,7 +41,9 @@ async function main() {
       "--env", `POSTGRES_USER=${user}`,
       "--env", `POSTGRES_PASSWORD=${password}`,
       "--publish", "127.0.0.1::5432",
-      "postgres:17-alpine",
+      // The pgvector image is Postgres plus the vector extension, which the
+      // step 8 migrations and retrieval tests need.
+      "pgvector/pgvector:pg17",
     ]);
     started = true;
     const port = docker(["inspect", "--format", "{{(index (index .NetworkSettings.Ports \"5432/tcp\") 0).HostPort}}", container]);
