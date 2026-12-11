@@ -39,7 +39,7 @@ export async function seedCompany(client: Client, targetOrgId: string): Promise<
     const [customers, categories, products, orders, items] = await Promise.all([
       tx.query("SELECT customer_id::text, customer_name, email, city FROM customers WHERE org_id = $1", ["demo-stockroom"]),
       tx.query("SELECT category_id::text, category_name FROM categories WHERE org_id = $1", ["demo-stockroom"]),
-      tx.query(`SELECT p.product_id::text, p.product_sku, p.product_name, p.list_price::text, c.category_name
+      tx.query(`SELECT p.product_id::text, p.product_sku, p.product_name, p.list_price::text, p.description, c.category_name
                   FROM products p JOIN categories c USING (org_id, category_id) WHERE p.org_id = $1`, ["demo-stockroom"]),
       tx.query(`SELECT o.order_id, o.order_date::text, c.email
                   FROM orders o JOIN customers c USING (org_id, customer_id) WHERE o.org_id = $1`, ["demo-stockroom"]),
@@ -67,8 +67,11 @@ export async function seedCompany(client: Client, targetOrgId: string): Promise<
       const categoryId = categoryIds.get(row.category_name as string);
       if (!categoryId) throw new Error("Demo category could not be copied.");
       await tx.query(
-        "INSERT INTO products (org_id, product_sku, product_name, category_id, list_price) VALUES ($1, $2, $3, $4::bigint, $5::numeric) ON CONFLICT (org_id, product_sku) DO NOTHING",
-        [targetOrgId, row.product_sku, row.product_name, categoryId, row.list_price],
+        `INSERT INTO products (org_id, product_sku, product_name, category_id, list_price, description)
+         VALUES ($1, $2, $3, $4::bigint, $5::numeric, $6)
+         ON CONFLICT (org_id, product_sku) DO UPDATE
+           SET description = COALESCE(products.description, EXCLUDED.description)`,
+        [targetOrgId, row.product_sku, row.product_name, categoryId, row.list_price, row.description],
       );
     }
     const productRows = await tx.query("SELECT product_id::text, product_sku FROM products WHERE org_id = $1", [targetOrgId]);

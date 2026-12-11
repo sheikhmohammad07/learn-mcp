@@ -11,7 +11,16 @@
     // HTTPS origins of company identity providers the server may fetch
     // discovery documents from. Empty by default; override it in .dev.vars
     // or with `wrangler secret put SSO_TRUSTED_IDP_ORIGINS`.
-    "SSO_TRUSTED_IDP_ORIGINS": ""
+    "SSO_TRUSTED_IDP_ORIGINS": "",
+    // "test" selects the deterministic offline embedder for unit tests and CI.
+    // Production uses the real model through the AI binding below.
+    "EMBEDDINGS": "bge-m3"
+  },
+  "ai": {
+    "binding": "AI",
+    // Workers AI always runs on Cloudflare, never inside the local runtime.
+    // Saying so explicitly keeps local dev and vitest from warning about it.
+    "remote": true
   },
   "alias": {
     "zod/v4": "zod"
