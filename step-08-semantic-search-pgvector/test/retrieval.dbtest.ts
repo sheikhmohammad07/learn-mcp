@@ -53,6 +53,10 @@ async function addProduct(client: Client, orgId: string, sku: string, name: stri
           description_embedding, description_embedding_model)
        VALUES ($1, $2, $3, $4::bigint, $5::numeric, $6, $7::vector, $8)
        ON CONFLICT (org_id, product_sku) DO UPDATE SET
+         -- The company seed copies the demo catalog, so P-101 already exists in
+         -- its "Shipping" category; move it so the fixture owns every column it
+         -- asserts on.
+         category_id = EXCLUDED.category_id,
          description = EXCLUDED.description,
          description_embedding = EXCLUDED.description_embedding,
          description_embedding_model = EXCLUDED.description_embedding_model`,

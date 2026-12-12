@@ -64,11 +64,11 @@ beforeAll(async () => {
   await seedCompany(client, "tenant-b");
   for (const [orgId, suffix, price] of [["tenant-a", "A", "12.50"], ["tenant-b", "B", "999.00"]] as const) {
     await forTenant({ client, orgId }, async (tx) => {
-      await tx.query("INSERT INTO customers (org_id, customer_name, email, city) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING", [orgId, `Matrix ${suffix}`, `matrix-${suffix}@example.test`, `City ${suffix}`]);
+      await tx.query("INSERT INTO customers (org_id, customer_name, email, city) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING", [orgId, `Matrix ${suffix}`, `matrix-${suffix.toLowerCase()}@example.test`, `City ${suffix}`]);
       await tx.query("INSERT INTO categories (org_id, category_name) VALUES ($1,$2) ON CONFLICT DO NOTHING", [orgId, `Category ${suffix}`]);
       const category = await tx.query<{ category_id: string }>("SELECT category_id::text FROM categories WHERE org_id=$1 AND category_name=$2", [orgId, `Category ${suffix}`]);
       await tx.query("INSERT INTO products (org_id, product_sku, product_name, category_id, list_price) VALUES ($1,$2,$3,$4::bigint,$5::numeric) ON CONFLICT DO NOTHING", [orgId, `MATRIX-${suffix}`, `Product ${suffix}`, category.rows[0]?.category_id, price]);
-      const customer = await tx.query<{ customer_id: string }>("SELECT customer_id::text FROM customers WHERE org_id=$1 AND email=$2", [orgId, `matrix-${suffix}@example.test`]);
+      const customer = await tx.query<{ customer_id: string }>("SELECT customer_id::text FROM customers WHERE org_id=$1 AND email=$2", [orgId, `matrix-${suffix.toLowerCase()}@example.test`]);
       const product = await tx.query<{ product_id: string }>("SELECT product_id::text FROM products WHERE org_id=$1 AND product_sku=$2", [orgId, `MATRIX-${suffix}`]);
       await tx.query("INSERT INTO orders (org_id, order_id, customer_id, order_date) VALUES ($1,7001,$2::bigint,'2026-01-10') ON CONFLICT DO NOTHING", [orgId, customer.rows[0]?.customer_id]);
       await tx.query("INSERT INTO order_items (org_id, order_id, line_number, product_id, quantity, unit_price) VALUES ($1,7001,1,$2::bigint,2,$3::numeric) ON CONFLICT DO NOTHING", [orgId, product.rows[0]?.product_id, price]);
@@ -96,11 +96,13 @@ describe("Neon tenant boundaries", () => {
         WHERE (n.nspname='public' AND c.relname=ANY($1::text[])) OR (n.nspname='staging' AND c.relname=ANY($2::text[]))`,
       [["customers", "categories", "products", "orders", "order_items"], ["flat_sales", "flat_sales_1nf", "orders_2nf", "products_2nf", "order_items_2nf"]],
     );
-    expect(policies).toHaveLength(businessTables.length);
+    expect(policies.rows).toHaveLength(businessTables.length);
     for (const policy of policies.rows) {
       expect(policy.is_public).toBe(true);
-      expect(policy.qual).toMatch(/org_id\s*=\s*current_setting\('app\.tenant_id', true\)/);
-      expect(policy.with_check).toMatch(/org_id\s*=\s*current_setting\('app\.tenant_id', true\)/);
+      // pg_get_expr prints the text argument's cast on newer Postgres versions
+      // (`current_setting('app.tenant_id'::text, true)`), so the cast is optional.
+      expect(policy.qual).toMatch(/org_id\s*=\s*current_setting\('app\.tenant_id'(?:::text)?,\s*true\)/);
+      expect(policy.with_check).toMatch(/org_id\s*=\s*current_setting\('app\.tenant_id'(?:::text)?,\s*true\)/);
     }
   });
 
@@ -138,7 +140,9 @@ describe("Neon tenant boundaries", () => {
         const rows = await forTenant({ client, orgId: "tenant-a" }, (tx) => answerBusinessQuestion(tx, "tenant-a", question, 2026));
         expect(JSON.stringify(rows)).not.toContain("Matrix B");
       }
-      const comparison = await forTenant({ client, orgId: "tenant-a" }, (tx) => compareSalesDesigns(tx, "tenant-a", "monthly_revenue", 2026));
+      // The matrix order below exists only in the relational design, so the
+      // two designs are compared on 2025, the year both hold the same rows.
+      const comparison = await forTenant({ client, orgId: "tenant-a" }, (tx) => compareSalesDesigns(tx, "tenant-a", "monthly_revenue", 2025));
       expect(comparison.matches).toBe(true);
       const page = await forTenant({ client, orgId: "tenant-a" }, (tx) => listOrders(tx, "tenant-a", { limit: 10, fromDate: "2026-01-01", toDate: "2026-02-01" }));
       expect(page.orders).toHaveLength(1);
@@ -170,7 +174,10 @@ describe("Neon tenant boundaries", () => {
       expect(after).toBe(before);
       await expect(forTenant({ client, orgId: "tenant-a" }, (tx) => tx.query("TRUNCATE customers"))).rejects.toThrow();
     } finally { await client.query("RESET ROLE"); }
-    await expect(forTenant({ client, orgId: "tenant-a" }, (tx) => tx.query("TRUNCATE customers"))).rejects.toThrow(/TRUNCATE is disabled/);
+    // Postgres checks foreign keys before BEFORE TRUNCATE triggers, so the
+    // owner-side check uses a leaf table (order_items) that no other table
+    // references; the trigger then raises its own error.
+    await expect(forTenant({ client, orgId: "tenant-a" }, (tx) => tx.query("TRUNCATE order_items"))).rejects.toThrow(/TRUNCATE is disabled/);
   });
 
   it("proves the data matrix catches a permissive WITH CHECK and a tool call outside forTenant", async () => {
@@ -228,7 +235,9 @@ describe("Neon tenant boundaries", () => {
     assertBusinessQueriesAreTenantScoped(traced.queries, "tenant-a");
     const listQuery = traced.queries.find(({ sql }) => /FROM orders o/i.test(sql) && /LIMIT \$\d+/i.test(sql));
     expect(listQuery).toBeDefined();
-    const unscopedToolQuery = listQuery?.sql.replace(/o\.org_id\s*=\s*\$1\s+AND\s*/i, "") ?? "";
+    // The list query's only filter may be the tenant clause (no dates here),
+    // so the `AND` after it is optional when removing it.
+    const unscopedToolQuery = listQuery?.sql.replace(/o\.org_id\s*=\s*\$1(?:\s+AND)?\s*/i, "") ?? "";
     expect(() => assertBusinessQueriesAreTenantScoped([{ sql: unscopedToolQuery, values: listQuery?.values ?? [] }], "tenant-a")).toThrow(/lacks a parameterized org_id filter/);
   });
 });

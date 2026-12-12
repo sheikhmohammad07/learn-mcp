@@ -258,10 +258,11 @@ const queryByQuestion: Record<BusinessQuestion, string> = {
     JOIN orders o USING (org_id, order_id)
     WHERE c.org_id = $1 AND o.order_date >= $2 AND o.order_date < $3
     GROUP BY c.category_name ORDER BY revenue DESC, label LIMIT 10`,
+  // "returning" is a reserved word in Postgres, so the subquery needs another alias.
   repeat_customers: `SELECT count(*)::bigint AS repeat_customers FROM (
     SELECT customer_id FROM orders WHERE org_id = $1 AND order_date >= $2 AND order_date < $3
     GROUP BY customer_id HAVING count(*) > 1
-  ) AS returning`,
+  ) AS repeat_buyers`,
   daily_revenue: `SELECT o.order_date AS period, sum(i.quantity * i.unit_price)::numeric(12,2) AS revenue
     FROM orders o JOIN order_items i USING (org_id, order_id)
     WHERE o.org_id = $1 AND o.order_date >= $2 AND o.order_date < $3
@@ -317,7 +318,7 @@ const flatQueryByQuestion: Record<BusinessQuestion, string> = {
       SELECT customer_email FROM (
         SELECT DISTINCT order_id, customer_email FROM flat_lines
       ) AS customer_orders GROUP BY customer_email HAVING count(*) > 1
-    ) AS returning`,
+    ) AS repeat_buyers`,
   daily_revenue: `${flatSalesCte}
     SELECT order_date AS period, sum(quantity * unit_price)::numeric(12,2) AS revenue
       FROM flat_lines GROUP BY order_date ORDER BY order_date LIMIT 100`,
