@@ -77,20 +77,35 @@ export function splitPolicyRules(source: string): ParsedPolicy {
 /** How many policy passages one search returns. */
 export const POLICY_RESULT_LIMIT = 3;
 
+/**
+ * The lowest cosine similarity that still counts as an answer, per model.
+ * A different model places meaning differently, so it needs its own number.
+ *
+ * Measured with `npm run eval:retrieval` on the twelve-question set: with
+ * bge-m3 the off-topic questions peaked at 0.24 and 0.26, while the weakest
+ * real answer scored 0.70, so 0.50 sits in the middle of that gap. With the
+ * test embedder the same gap runs from 0.23 to 0.41, so its threshold is 0.30.
+ * Both keep every answer and every abstention correct; a change that moves
+ * either gap should move these numbers with it.
+ */
 const POLICY_SIMILARITY_THRESHOLDS: Readonly<Record<string, number>> = {
   [REAL_EMBEDDING_MODEL]: 0.5,
   [TEST_EMBEDDING_MODEL]: 0.3,
 };
 
+/**
+ * The same idea for product descriptions. A code question (`matchedBy:
+ * "words"`) never depends on this number, because the SKU match does not use
+ * the embedding at all.
+ */
 const PRODUCT_SIMILARITY_THRESHOLDS: Readonly<Record<string, number>> = {
   [REAL_EMBEDDING_MODEL]: 0.35,
   [TEST_EMBEDDING_MODEL]: 0.15,
 };
 
 /**
- * The lowest cosine similarity that still counts as an answer, per model.
- * A different model places meaning differently, so it needs its own number;
- * step 08's eval question set tunes these two values side by side.
+ * The lowest cosine similarity that still counts as an answer, per model;
+ * see the note above for how the two policy values were measured.
  */
 export function policySimilarityThreshold(model: string): number {
   const threshold = POLICY_SIMILARITY_THRESHOLDS[model];

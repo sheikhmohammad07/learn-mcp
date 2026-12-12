@@ -200,12 +200,14 @@ async function main() {
     },
   ];
 
-  const selection = (process.env.EMBEDDINGS ?? REAL_EMBEDDING_MODEL).trim().toLowerCase();
+  const choice = (process.env.EMBEDDINGS ?? "bge-m3").trim().toLowerCase();
+  // Accept the full model name too, since that is what EMBEDDING_MODEL holds.
+  const selection = choice === REAL_EMBEDDING_MODEL ? "bge-m3" : choice;
   let embedder: Embedder;
   if (selection === "test") {
     // The test embedder makes deterministic vectors from words, so a CI run
     // needs no token and no network.
-    embedder = createEmbedder(undefined, selection);
+    embedder = createEmbedder(undefined, "test");
   } else {
     const accountId = await requireSetting("CLOUDFLARE_ACCOUNT_ID");
     const token = await requireSetting("WORKERS_AI_API_TOKEN");
