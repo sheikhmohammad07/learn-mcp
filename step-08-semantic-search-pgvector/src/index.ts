@@ -19,7 +19,7 @@ import { answerBusinessQuestion, businessQuestions, compareSalesDesigns, createO
 import { companySettingsSchema, defaultCompanySettings, getCompanySettings, saveCompanySettings, type CompanySettings } from "./company-settings";
 import { inviteCompanyMember, listMyCompanies, removeCompanyMember, requireCompanyAdmin, TenantToolError, type OrganizationManagementAdapter } from "./company-management";
 import { createEmbedder, EmbeddingError } from "./embeddings";
-import { findProductsByMeaning, replacePolicyDocument, searchPolicyPassages, splitPolicyRules } from "./retrieval";
+import { findProducts, replacePolicyDocument, searchPolicyPassages, splitPolicyRules } from "./retrieval";
 
 const rowSchema = z.record(z.string(), z.unknown());
 
@@ -315,7 +315,7 @@ function createServer(tenant: TenantContext): McpServer {
     "find_products",
     {
       title: "Find products by meaning",
-      description: "Find products in the signed-in company's catalog by meaning, matching the request against each product's description. Returns SKU, name, price, category and similarity. Mention the SKU or name of every product you recommend; when matches is empty, say that nothing in the catalog matches.",
+      description: "Find products in the signed-in company's catalog by searching both by meaning, against each product's description, and by words, against SKU and name, then merging the two lists. matchedBy says which search found each product: \"both\", \"meaning\" or \"words\"; a code such as P-102 is only matched exactly by words. Returns SKU, name, price, category and similarity. Mention the SKU or name of every product you recommend; when matches is empty, say that nothing in the catalog matches.",
       inputSchema: toolInputSchemas.find_products,
       outputSchema: z.object({
         matches: z.array(z.object({
@@ -326,6 +326,7 @@ function createServer(tenant: TenantContext): McpServer {
           category: z.string(),
           description: z.string(),
           similarity: z.number(),
+          matchedBy: z.enum(["meaning", "words", "both"]),
         })),
         message: z.string(),
       }),
@@ -335,11 +336,13 @@ function createServer(tenant: TenantContext): McpServer {
       try {
         const { model, vector } = await questionVector(query);
         const result = await withTenantDatabase(tenant, env, (client) =>
-          findProductsByMeaning(client, tenant.orgId, vector, model, limit));
+          findProducts(client, tenant.orgId, vector, model, query, limit));
         const text = result.matches.length === 0
           ? result.message
           : `${result.message}\n${result.matches.map((product) =>
-              `- ${product.name} (${product.sku}), ${product.price} (similarity ${product.similarity.toFixed(2)}): ${product.description}`,
+              `- ${product.name} (${product.sku}), ${product.price} [matched by ${product.matchedBy}]${
+                product.similarity > 0 ? ` similarity ${product.similarity.toFixed(2)}` : ""
+              }: ${product.description}`,
             ).join("\n")}`;
         return {
           content: [{ type: "text" as const, text }],

@@ -3,8 +3,9 @@ import { basename, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { Client } from "pg";
 import { readSetting, requireSetting } from "./database-config";
+import { workersAiRunner } from "./workers-ai-runner";
 import { forTenant } from "../src/tenant-db";
-import { embedTexts, REAL_EMBEDDING_MODEL, type EmbeddingModelRunner } from "../src/embeddings";
+import { createEmbedder, REAL_EMBEDDING_MODEL, type Embedder } from "../src/embeddings";
 import { splitPolicyRules, replacePolicyDocument, type PolicyRule } from "../src/retrieval";
 
 type Company = {
@@ -98,47 +99,18 @@ async function readPolicies(company: Company): Promise<LoadedPolicy[]> {
   return documents;
 }
 
-async function embedMany(runner: EmbeddingModelRunner, texts: string[]): Promise<number[][]> {
+async function embedMany(embedder: Embedder, texts: string[]): Promise<number[][]> {
   const vectors: number[][] = [];
   for (let index = 0; index < texts.length; index += MAX_EMBEDDING_BATCH) {
-    vectors.push(...await embedTexts(runner, texts.slice(index, index + MAX_EMBEDDING_BATCH)));
+    vectors.push(...await embedder.embed(texts.slice(index, index + MAX_EMBEDDING_BATCH)));
   }
   return vectors;
-}
-
-/**
- * A Workers AI client for this machine. The token is read from the git-ignored
- * .migration.vars, and is named WORKERS_AI_API_TOKEN so Wrangler never picks it
- * up for a deploy.
- */
-function workersAiRunner(accountId: string, token: string): EmbeddingModelRunner {
-  return {
-    async run(model, input) {
-      const response = await fetch(
-        `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(accountId)}/ai/run/${model}`,
-        {
-          method: "POST",
-          headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
-          body: JSON.stringify(input),
-        },
-      );
-      const body = await response.json().catch(() => null) as
-        | { result?: unknown; success?: boolean; errors?: Array<{ message?: string }> }
-        | null;
-      if (!response.ok || !body || body.success === false) {
-        const detail = body?.errors?.map((error) => error.message).filter(Boolean).join("; ") || `HTTP ${response.status}`;
-        throw new Error(`Workers AI request for ${model} failed: ${detail}`);
-      }
-      return body.result;
-    },
-  };
 }
 
 async function loadCompany(
   slot: CompanySlot,
   documents: LoadedPolicy[],
-  runner: EmbeddingModelRunner,
-  model: string,
+  embedder: Embedder,
 ): Promise<void> {
   const client = new Client({ connectionString: slot.connectionString });
   client.on("error", () => console.error(`${slot.name} database connection reported an error.`));
@@ -148,7 +120,7 @@ async function loadCompany(
     // transaction open while other requests wait.
     const embeddedDocuments: Array<LoadedPolicy & { vectors: number[][] }> = [];
     for (const document of documents) {
-      const vectors = await embedMany(runner, document.rules.map((rule) => rule.content));
+      const vectors = await embedMany(embedder, document.rules.map((rule) => rule.content));
       embeddedDocuments.push({ ...document, vectors });
     }
 
@@ -160,7 +132,7 @@ async function loadCompany(
           ORDER BY product_id`,
         [slot.orgId],
       ));
-    const productVectors = await embedMany(runner, products.rows.map((product) => product.description));
+    const productVectors = await embedMany(embedder, products.rows.map((product) => product.description));
 
     await forTenant({ client, orgId: slot.orgId }, async (tx) => {
       for (const document of embeddedDocuments) {
@@ -169,7 +141,7 @@ async function loadCompany(
           title: document.title,
           sourceFile: document.sourceFile,
           content: document.content,
-          model,
+          model: embedder.model,
           rules: document.rules,
           embeddings: document.vectors,
         });
@@ -182,12 +154,12 @@ async function loadCompany(
               SET description_embedding = $3::vector,
                   description_embedding_model = $4
             WHERE org_id = $1 AND product_id = $2::bigint`,
-          [slot.orgId, product.product_id, JSON.stringify(productVectors[index]), model],
+          [slot.orgId, product.product_id, JSON.stringify(productVectors[index]), embedder.model],
         );
       }
     });
 
-    console.log(`${slot.name}: ${embeddedDocuments.length} documents and ${products.rows.length} product descriptions embedded with ${model}.`);
+    console.log(`${slot.name}: ${embeddedDocuments.length} documents and ${products.rows.length} product descriptions embedded with ${embedder.model}.`);
   } finally {
     await client.end();
   }
@@ -228,13 +200,21 @@ async function main() {
     },
   ];
 
-  const accountId = await requireSetting("CLOUDFLARE_ACCOUNT_ID");
-  const token = await requireSetting("WORKERS_AI_API_TOKEN");
-  const runner = workersAiRunner(accountId, token);
+  const selection = (process.env.EMBEDDINGS ?? REAL_EMBEDDING_MODEL).trim().toLowerCase();
+  let embedder: Embedder;
+  if (selection === "test") {
+    // The test embedder makes deterministic vectors from words, so a CI run
+    // needs no token and no network.
+    embedder = createEmbedder(undefined, selection);
+  } else {
+    const accountId = await requireSetting("CLOUDFLARE_ACCOUNT_ID");
+    const token = await requireSetting("WORKERS_AI_API_TOKEN");
+    embedder = createEmbedder(workersAiRunner(accountId, token), selection);
+  }
 
   for (const slot of slots) {
     const documents = await readPolicies(slot);
-    await loadCompany(slot, documents, runner, REAL_EMBEDDING_MODEL);
+    await loadCompany(slot, documents, embedder);
   }
 }
 

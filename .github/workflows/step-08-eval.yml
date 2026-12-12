@@ -1,0 +1,87 @@
+# Step 08: measure retrieval on every push.
+#
+# GitHub only runs workflows from .github/workflows at the repository root, so
+# the file lives here rather than inside the step folder. It uses the test
+# embedder, which needs no token and no network, and fails when retrieval gets
+# worse: fewer answers found in the top three, fewer correct abstentions, or a
+# product-code question the hybrid search stops finding.
+
+name: Step 08 retrieval eval
+
+on:
+  push:
+    paths:
+      - "step-08-semantic-search-pgvector/**"
+      - ".github/workflows/step-08-eval.yml"
+  pull_request:
+    paths:
+      - "step-08-semantic-search-pgvector/**"
+      - ".github/workflows/step-08-eval.yml"
+  workflow_dispatch:
+
+jobs:
+  retrieval:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        # Same image as npm run test:database, so the CI database matches the
+        # one the database tests use.
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_DB: learn_mcp_test
+          POSTGRES_USER: bootcamp_test
+          POSTGRES_PASSWORD: bootcamp_test_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U bootcamp_test -d learn_mcp_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      # One database, two companies: the shared fixtures and the enterprise
+      # fixtures are written to different company IDs so they do not overwrite
+      # each other. In production these are two Neon databases.
+      DATABASE_URL: postgresql://bootcamp_test:bootcamp_test_password@localhost:5432/learn_mcp_test
+      DATABASE_URL_HYPERDRIVE_ENTERPRISE_STOCKROOM: postgresql://bootcamp_test:bootcamp_test_password@localhost:5432/learn_mcp_test
+      CONNECTOR_DATABASE_PASSWORD: ci-only-connector-password-not-a-real-secret-0123456789abcdef
+      EMBED_SHARED_ORG_ID: demo-stockroom
+      EMBED_ENTERPRISE_ORG_ID: demo-enterprise
+      EVAL_SHARED_ORG_ID: demo-stockroom
+      EVAL_ENTERPRISE_ORG_ID: demo-enterprise
+      EMBEDDINGS: test
+    defaults:
+      run:
+        working-directory: step-08-semantic-search-pgvector
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: step-08-semantic-search-pgvector/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Type-check the Worker and the scripts
+        run: |
+          npm run typecheck
+          npm run typecheck:database
+
+      - name: Unit tests
+        # The OAuth discovery test waits on a fixed timeout inside Better Auth,
+        # so the default 20s test timeout is too tight on a shared runner.
+        # test:database is not run here: it needs Docker and runs on the
+        # learner's machine.
+        run: npx vitest run --testTimeout=60000
+
+      - name: Create the schema
+        run: npm run db:migrate
+
+      - name: Load the policy fixtures with the test embedder
+        run: npm run embed
+
+      - name: Measure retrieval and fail if it got worse
+        run: npm run eval:retrieval -- --model=test --gate

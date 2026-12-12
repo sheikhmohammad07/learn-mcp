@@ -12,6 +12,7 @@
     "db:migrate:all": "tsx scripts/migrate-all-tenants.ts",
     "db:seed": "tsx scripts/seed-company.ts",
     "embed": "tsx scripts/embed.ts",
+    "eval:retrieval": "tsx scripts/retrieval-eval.ts",
     "typecheck": "wrangler types && tsc",
     "typecheck:database": "tsc --noEmit --project tsconfig.database.json"
   },

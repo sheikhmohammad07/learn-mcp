@@ -10,14 +10,17 @@ import {
   testEmbedding,
 } from "../src/embeddings";
 import {
+  findProducts,
   findProductsByMeaning,
   POLICY_ABSTAIN_MESSAGE,
   POLICY_DOCUMENT_TOO_LARGE_MESSAGE,
   POLICY_RESULT_LIMIT,
   policySimilarityThreshold,
+  productSearchTerms,
   PRODUCT_EMPTY_MESSAGE,
   productSimilarityThreshold,
   replacePolicyDocument,
+  searchProductsByWords,
   searchPolicyPassages,
   splitPolicyRules,
 } from "../src/retrieval";
@@ -305,6 +308,42 @@ function productSearchClient(products: StoredProduct[]) {
         tenant = String(values[0]);
         return { rows: [], rowCount: 0 };
       }
+      // The word search: the fake scores rows the same way the SQL does, so a
+      // hybrid result can be checked without a database.
+      if (sql.includes("unnest($3::text[])")) {
+        const [orgId, phrase, tokens, limit] = values as [string, string, string[], number];
+        const rows = products
+          .filter((product) => product.orgId === tenant && product.orgId === orgId)
+          .map((product) => {
+            const sku = product.sku.toLowerCase();
+            const name = product.name.toLowerCase();
+            const description = product.description.toLowerCase();
+            const codeHit = tokens.some((token) => sku.includes(token));
+            const phraseHit = phrase.length > 0 && (sku === phrase || name.includes(phrase));
+            const score =
+              (sku === phrase ? 1000 : 0)
+              + (codeHit ? 100 : 0)
+              + (phraseHit ? 50 : 0)
+              + tokens.filter((token) => name.includes(token)).length * 5
+              + tokens.filter((token) => description.includes(token)).length;
+            const matched = sku === phrase || phraseHit || codeHit
+              || tokens.some((token) => sku.includes(token) || name.includes(token) || description.includes(token));
+            return { product, score, matched };
+          })
+          .filter((entry) => entry.matched && entry.score > 0)
+          .sort((left, right) => right.score - left.score || left.product.name.localeCompare(right.product.name))
+          .slice(0, limit)
+          .map(({ product, score }) => ({
+            product_id: product.productId,
+            product_sku: product.sku,
+            product_name: product.name,
+            list_price: product.price,
+            category_name: product.category,
+            description: product.description,
+            score,
+          }));
+        return { rows, rowCount: rows.length };
+      }
       if (/from\s+public\.products/i.test(sql)) {
         const [orgId, literal, model, threshold, limit] = values as [string, string, string, number, number];
         const vector = JSON.parse(literal) as number[];
@@ -359,6 +398,92 @@ describe("product search", () => {
     const client = productSearchClient(catalog);
     const result = await forTenant({ orgId: "company-a", client }, (tx) =>
       findProductsByMeaning(tx, "company-a", testEmbedding("weather forecast"), TEST_EMBEDDING_MODEL));
+    expect(result.matches).toEqual([]);
+    expect(result.message).toBe(PRODUCT_EMPTY_MESSAGE);
+  });
+});
+
+const codeCatalog: StoredProduct[] = [
+  {
+    orgId: "company-a", productId: "31", sku: "P-201", name: "Desk Organizer", price: "18.00", category: "Office",
+    description: "Desktop organizer with compartments for pens, clips and small office supplies.",
+    model: TEST_EMBEDDING_MODEL, embedding: testEmbedding("Desktop organizer with compartments for pens, clips and small office supplies."),
+  },
+  {
+    orgId: "company-a", productId: "32", sku: "P-303", name: "Glass Jar Set", price: "16.00", category: "Housewares",
+    description: "Set of glass jars with lids for storing dry goods and leftovers.",
+    model: TEST_EMBEDDING_MODEL, embedding: testEmbedding("Set of glass jars with lids for storing dry goods and leftovers."),
+  },
+  {
+    orgId: "company-b", productId: "41", sku: "B-201", name: "Other Organizer", price: "20.00", category: "Office",
+    description: "Company B desk organizer for internal use only.",
+    model: TEST_EMBEDDING_MODEL, embedding: testEmbedding("Company B desk organizer for internal use only."),
+  },
+];
+
+describe("search by words beside search by meaning", () => {
+  it("keeps useful words from a product question and drops one-letter fragments", () => {
+    const { phrase, tokens } = productSearchTerms("What is product code P-201 used for?");
+    expect(tokens).toContain("201");
+    expect(tokens).not.toContain("p");
+    expect(tokens).not.toContain("for");
+    // A long question is not a product name, so it must not be used as one.
+    expect(productSearchTerms("Do we stock SKU P-102, and what is it for?").phrase).toBe("");
+    // A short one may be a name or a code, and both are worth matching.
+    expect(phrase).toBe("what is product code p-201 used for?");
+    expect(productSearchTerms("packing tape").phrase).toBe("packing tape");
+    expect(productSearchTerms("P-102").phrase).toBe("p-102");
+  });
+
+  it("finds a product by its code when search by meaning finds nothing", async () => {
+    const client = productSearchClient(codeCatalog);
+    const question = "What is product code P-201 used for?";
+    const vector = testEmbedding(question);
+
+    const byMeaning = await forTenant({ orgId: "company-a", client }, (tx) =>
+      findProductsByMeaning(tx, "company-a", vector, TEST_EMBEDDING_MODEL));
+    expect(byMeaning.matches).toEqual([]);
+
+    const byWords = await forTenant({ orgId: "company-a", client }, (tx) =>
+      searchProductsByWords(tx, "company-a", question, 5));
+    expect(byWords.matches.map((match) => match.sku)).toEqual(["P-201"]);
+    // A word match carries no similarity; matchedBy says how it was found.
+    expect(byWords.matches[0]).toMatchObject({ name: "Desk Organizer", matchedBy: "words", similarity: 0 });
+  });
+
+  it("searches words only inside the signed-in company", async () => {
+    const client = productSearchClient(codeCatalog);
+    const result = await forTenant({ orgId: "company-b", client }, (tx) =>
+      searchProductsByWords(tx, "company-b", "product code P-201", 5));
+    expect(result.matches.map((match) => match.sku)).toEqual(["B-201"]);
+    expect(JSON.stringify(result)).not.toContain("P-201");
+  });
+
+  it("merges both lists so a code question returns the code's product first", async () => {
+    const client = productSearchClient(codeCatalog);
+    const question = "What is product code P-201 used for?";
+    const result = await forTenant({ orgId: "company-a", client }, (tx) =>
+      findProducts(tx, "company-a", testEmbedding(question), TEST_EMBEDDING_MODEL, question, 5));
+
+    expect(result.matches[0]).toMatchObject({ sku: "P-201", matchedBy: "words" });
+    expect(result.message).toContain("by meaning and by words");
+  });
+
+  it("still returns the right product for a plain description question", async () => {
+    const client = productSearchClient(codeCatalog);
+    const question = "something to hold pens and clips on a desk";
+    const result = await forTenant({ orgId: "company-a", client }, (tx) =>
+      findProducts(tx, "company-a", testEmbedding(question), TEST_EMBEDDING_MODEL, question, 5));
+
+    expect(result.matches.map((match) => match.sku)).toEqual(["P-201"]);
+    expect(["both", "meaning", "words"]).toContain(result.matches[0]?.matchedBy);
+  });
+
+  it("says so when neither search finds anything", async () => {
+    const client = productSearchClient(codeCatalog);
+    const question = "weather forecast for tomorrow";
+    const result = await forTenant({ orgId: "company-a", client }, (tx) =>
+      findProducts(tx, "company-a", testEmbedding(question), TEST_EMBEDDING_MODEL, question, 5));
     expect(result.matches).toEqual([]);
     expect(result.message).toBe(PRODUCT_EMPTY_MESSAGE);
   });

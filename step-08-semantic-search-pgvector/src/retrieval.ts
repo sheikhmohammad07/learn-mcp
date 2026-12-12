@@ -122,6 +122,9 @@ export type PolicySearch = {
 export const POLICY_ABSTAIN_MESSAGE =
   "No policy passage matched this question closely enough. Tell the user the company's policies do not cover it, and do not guess or use general knowledge.";
 
+/** Which search found the product, so the model can trust a code match. */
+export type ProductMatchSource = "meaning" | "words" | "both";
+
 export type ProductMatch = {
   productId: string;
   sku: string;
@@ -129,7 +132,9 @@ export type ProductMatch = {
   price: string;
   category: string;
   description: string;
+  /** Cosine similarity of the description; 0 when only the words matched. */
   similarity: number;
+  matchedBy: ProductMatchSource;
 };
 
 export type ProductSearch = {
@@ -240,6 +245,7 @@ export async function searchPolicyPassages(
   orgId: string,
   questionVector: number[],
   model: string,
+  threshold = policySimilarityThreshold(model),
 ): Promise<PolicySearch> {
   const result = await client.query<{
     document_id: string;
@@ -258,7 +264,7 @@ export async function searchPolicyPassages(
         AND 1 - (p.embedding <=> $2::vector) >= $4
       ORDER BY p.embedding <=> $2::vector
       LIMIT ${POLICY_RESULT_LIMIT}`,
-    [orgId, vectorLiteral(questionVector, model), model, policySimilarityThreshold(model)],
+    [orgId, vectorLiteral(questionVector, model), model, threshold],
   );
 
   const passages = result.rows.map((row) => ({
@@ -305,7 +311,7 @@ export async function findProductsByMeaning(
   }>(
     `SELECT p.product_id::text AS product_id, p.product_sku, p.product_name,
             p.list_price::numeric(12,2)::text AS list_price, c.category_name,
-            p.description,
+            coalesce(p.description, '') AS description,
             1 - (p.description_embedding <=> $2::vector) AS similarity
        FROM public.products p
        JOIN public.categories c USING (org_id, category_id)
@@ -326,11 +332,201 @@ export async function findProductsByMeaning(
     category: row.category_name,
     description: row.description,
     similarity: similarityOf(row.similarity),
+    matchedBy: "meaning" as const,
   }));
   return {
     matches,
     message: matches.length === 0
       ? PRODUCT_EMPTY_MESSAGE
-      : `Found ${matches.length} product${matches.length === 1 ? "" : "s"}. Mention the SKU or name of every product you recommend.`,
+      : `Found ${matches.length} product${matches.length === 1 ? "" : "s"} by meaning. Mention the SKU or name of every product you recommend.`,
+  };
+}
+
+/**
+ * Words an embedding blurs: a product code such as "P-102" is a handful of
+ * characters, and the model sees it as ordinary tokens. Search by words
+ * compares them with the SKU and the name directly, which is exact.
+ *
+ * The phrase (the whole question) only counts when it is short enough to be a
+ * name; a long question would match almost nothing.
+ */
+const MAX_PHRASE_CHARACTERS = 40;
+const MAX_SEARCH_TOKENS = 12;
+const MIN_TOKEN_CHARACTERS = 2;
+
+/**
+ * Function words carry no product meaning. Searching on "for" or "the" would
+ * match every description, so an off-topic question would still return five
+ * products instead of nothing.
+ */
+const PRODUCT_SEARCH_STOP_WORDS = new Set([
+  "a", "an", "and", "any", "are", "as", "at", "be", "but", "by", "can", "do",
+  "does", "for", "from", "has", "have", "how", "i", "if", "in", "into", "is",
+  "it", "its", "may", "me", "my", "of", "on", "or", "our", "should", "so",
+  "some", "than", "that", "the", "their", "them", "then", "there", "these",
+  "they", "this", "those", "to", "us", "was", "we", "were", "what", "when",
+  "where", "which", "who", "why", "will", "with", "would", "you", "your",
+]);
+
+export function productSearchTerms(query: string): { phrase: string; tokens: string[] } {
+  const trimmed = query.trim().toLowerCase();
+  const phrase = trimmed.length <= MAX_PHRASE_CHARACTERS ? trimmed : "";
+  const tokens = [...new Set(
+    trimmed
+      .split(/[^a-z0-9]+/)
+      .filter((token) => token.length >= MIN_TOKEN_CHARACTERS && !PRODUCT_SEARCH_STOP_WORDS.has(token)),
+  )].slice(0, MAX_SEARCH_TOKENS);
+  return { phrase, tokens };
+}
+
+/**
+ * Find products whose SKU, name or description contains the words in the
+ * question. Runs inside the caller's tenant transaction, so it sees only this
+ * company's catalog. An exact or partial code match outranks a word that also
+ * appears in a description.
+ */
+export async function searchProductsByWords(
+  client: Client,
+  orgId: string,
+  query: string,
+  limit = 5,
+): Promise<ProductSearch> {
+  if (!Number.isInteger(limit) || limit < 1 || limit > 10) {
+    throw new RangeError("Ask for between 1 and 10 products.");
+  }
+  const { phrase, tokens } = productSearchTerms(query);
+  if (phrase.length === 0 && tokens.length === 0) {
+    return { matches: [], message: PRODUCT_EMPTY_MESSAGE };
+  }
+
+  const result = await client.query<{
+    product_id: string;
+    product_sku: string;
+    product_name: string;
+    list_price: string;
+    category_name: string;
+    description: string | null;
+    score: number;
+  }>(
+    `SELECT p.product_id::text AS product_id, p.product_sku, p.product_name,
+            p.list_price::numeric(12,2)::text AS list_price, c.category_name,
+            p.description,
+            ( CASE WHEN lower(p.product_sku) = $2 THEN 1000 ELSE 0 END
+            + CASE WHEN EXISTS (
+                  SELECT 1 FROM unnest($3::text[]) AS q(token)
+                   WHERE lower(p.product_sku) LIKE '%' || q.token || '%'
+                ) THEN 100 ELSE 0 END
+            + CASE WHEN length($2) > 0 AND lower(p.product_name) LIKE '%' || $2 || '%' THEN 50 ELSE 0 END
+            + ( SELECT count(*) FROM unnest($3::text[]) AS q(token)
+                 WHERE lower(p.product_name) LIKE '%' || q.token || '%' ) * 5
+            + ( SELECT count(*) FROM unnest($3::text[]) AS q(token)
+                 WHERE lower(coalesce(p.description, '')) LIKE '%' || q.token || '%' )
+            ) AS score
+       FROM public.products p
+       JOIN public.categories c USING (org_id, category_id)
+      WHERE p.org_id = $1
+        AND ( ( length($2) > 0 AND lower(p.product_sku) = $2 )
+           OR EXISTS (
+                 SELECT 1 FROM unnest($3::text[]) AS q(token)
+                  WHERE lower(p.product_sku) LIKE '%' || q.token || '%'
+                     OR lower(p.product_name) LIKE '%' || q.token || '%'
+                     OR lower(coalesce(p.description, '')) LIKE '%' || q.token || '%'
+              )
+           OR ( length($2) > 0 AND lower(p.product_name) LIKE '%' || $2 || '%' ) )
+      ORDER BY score DESC, p.product_name
+      LIMIT $4`,
+    [orgId, phrase, tokens, limit],
+  );
+
+  const matches = result.rows.map((row) => ({
+    productId: row.product_id,
+    sku: row.product_sku,
+    name: row.product_name,
+    price: row.list_price,
+    category: row.category_name,
+    description: row.description ?? "",
+    // A word match carries no similarity; saying 0.00 is honest, and the
+    // matchedBy field tells the model how the product was found.
+    similarity: 0,
+    matchedBy: "words" as const,
+  }));
+  return {
+    matches,
+    message: matches.length === 0
+      ? PRODUCT_EMPTY_MESSAGE
+      : `Found ${matches.length} product${matches.length === 1 ? "" : "s"} by words. Mention the SKU or name of every product you recommend.`,
+  };
+}
+
+/** Reciprocal rank fusion: a list's weight falls with its rank position. */
+const RRF_K = 60;
+
+/**
+ * Weight added when a product's SKU contains a code from the question. It is
+ * larger than one rank-1 fusion weight (1 / 61), so an exact code match wins
+ * outright instead of tying with the nearest match by meaning.
+ */
+const CODE_MATCH_BONUS = 0.05;
+
+/** A token that looks like part of a product code, such as "102" in P-102. */
+const CODE_TOKEN = /^(?=.*\d)[a-z0-9]{3,}$/;
+
+function codeTokensOf(question: string): string[] {
+  return productSearchTerms(question).tokens.filter((token) => CODE_TOKEN.test(token));
+}
+
+/**
+ * Search by meaning and by words, then merge the two lists with reciprocal
+ * rank fusion. A product code is found exactly by words and only roughly by
+ * meaning, so a question that names a SKU needs both searches; fusing by rank
+ * keeps one search from flooding the other.
+ *
+ * Under RRF a rank-1 meaning match and a rank-1 word match score exactly the
+ * same, so a product whose SKU contains a code from the question gets a bonus
+ * and wins. Naming a code is the strongest thing a user can ask for.
+ */
+export async function findProducts(
+  client: Client,
+  orgId: string,
+  questionVector: number[],
+  model: string,
+  question: string,
+  limit = 5,
+): Promise<ProductSearch> {
+  const codeTokens = codeTokensOf(question);
+  const isCodeMatch = (match: ProductMatch): boolean =>
+    codeTokens.some((token) => match.sku.toLowerCase().includes(token));
+
+  // One client, one tenant transaction: the two queries run in order and see
+  // the same company.
+  const byMeaning = await findProductsByMeaning(client, orgId, questionVector, model, limit);
+  const byWords = await searchProductsByWords(client, orgId, question, limit);
+
+  const fused = new Map<string, { match: ProductMatch; score: number; sources: Set<ProductMatchSource> }>();
+  const add = (match: ProductMatch, source: ProductMatchSource, rank: number) => {
+    const entry = fused.get(match.productId) ?? { match, score: 0, sources: new Set<ProductMatchSource>() };
+    entry.score += 1 / (RRF_K + rank) + (isCodeMatch(match) ? CODE_MATCH_BONUS : 0);
+    entry.sources.add(source);
+    fused.set(match.productId, entry);
+  };
+  byMeaning.matches.forEach((match, index) => add(match, "meaning", index + 1));
+  byWords.matches.forEach((match, index) => add(match, "words", index + 1));
+
+  const matches = [...fused.values()]
+    .sort((left, right) =>
+      right.score - left.score
+      || left.match.similarity - right.match.similarity
+      || left.match.name.localeCompare(right.match.name))
+    .slice(0, limit)
+    .map(({ match, sources }) => ({
+      ...match,
+      matchedBy: sources.size > 1 ? "both" as const : match.matchedBy,
+    }));
+
+  return {
+    matches,
+    message: matches.length === 0
+      ? PRODUCT_EMPTY_MESSAGE
+      : `Found ${matches.length} product${matches.length === 1 ? "" : "s"} by meaning and by words. Mention the SKU or name of every product you recommend.`,
   };
 }
