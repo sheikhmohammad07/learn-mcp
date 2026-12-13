@@ -26,13 +26,17 @@ export async function applyMigrations(client: Client, through?: string): Promise
 
     for (const filename of files) {
       const sql = await readFile(new URL(filename, migrationsDirectory), "utf8");
-      const checksum = createHash("sha256").update(sql).digest("hex");
+      // Hash the normalized line endings: the same file is CRLF on a Windows
+      // checkout and LF on Linux, and a record written before this guard
+      // normalized may hold either form, so a record is accepted in either.
+      const checksum = createHash("sha256").update(sql.replace(/\r\n/g, "\n")).digest("hex");
+      const recordedForms = new Set([checksum, createHash("sha256").update(sql).digest("hex")]);
       const previous = await client.query<{ checksum: string }>(
         "SELECT checksum FROM public._schema_migrations WHERE filename = $1",
         [filename],
       );
       if (previous.rows.length > 0) {
-        if (previous.rows[0].checksum !== checksum) {
+        if (!recordedForms.has(previous.rows[0].checksum)) {
           throw new Error(`${filename} changed after it was applied. Add a new numbered migration instead.`);
         }
         continue;
