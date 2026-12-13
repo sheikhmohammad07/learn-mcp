@@ -20,8 +20,12 @@ export default defineConfig({
 			BETTER_AUTH_URL: bindings.secret(),
 			AUTH_DB: bindings.d1({
 				name: "learn-mcp-step-09-auth",
-				id: "d81ba0e1-7fdd-48fe-9b25-723cbda1eb99",
+				id: "3440ae8b-5eda-4c23-9b83-c7e2b3e995ec",
 			}),
+			// TODO(step-09): these two still point at step-08's Hyperdrive configs.
+			// Create step-09's own configs in your terminal (the request holds the
+			// database password) and replace both ids before the first deploy.
+			// See docs/cloudflare-cli-with-your-agent.md, Hyperdrive.
 			HYPERDRIVE: bindings.hyperdrive({
 				id: "4c00b3ddaaf0433db9f76b98b97f0171",
 				dev: {
@@ -35,7 +39,7 @@ export default defineConfig({
 				},
 			}),
 			SETTINGS_KV: bindings.kv({
-				id: "17dc466acef7406cb7013f66a6e2afe6",
+				id: "42034171af584903a250278c6e6a2906",
 			}),
 			AI: bindings.ai({
 				dev: {
