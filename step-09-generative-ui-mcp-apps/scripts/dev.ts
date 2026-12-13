@@ -9,13 +9,13 @@ async function main() {
   if (!connectionString || connectionString.includes("dev-host")) {
     throw new Error(`${bindingEnvName} must point to the step-09-dev branch in .migration.vars or the shell environment.`);
   }
-  const wranglerEntrypoint = fileURLToPath(new URL("../node_modules/wrangler/bin/wrangler.js", import.meta.url));
-  const child = spawn(process.execPath, [wranglerEntrypoint, "dev", ...process.argv.slice(2)], {
+  const cfEntrypoint = fileURLToPath(new URL("../node_modules/cf/bin/cf", import.meta.url));
+  const child = spawn(process.execPath, [cfEntrypoint, "dev", ...process.argv.slice(2)], {
     stdio: "inherit",
     env: { ...process.env, [bindingEnvName]: connectionString },
   });
   child.once("error", () => {
-    console.error("Could not start Wrangler dev.");
+    console.error("Could not start cf dev.");
     process.exitCode = 1;
   });
   child.once("exit", (code, signal) => {

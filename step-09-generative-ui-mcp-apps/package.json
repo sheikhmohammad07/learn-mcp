@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "tsx scripts/dev.ts",
-    "deploy": "wrangler deploy",
+    "deploy": "cf deploy",
     "test": "vitest run",
     "test:database": "tsx scripts/test-database.ts",
     "db:migrate": "tsx scripts/migrate.ts",
@@ -14,7 +14,7 @@
     "embed": "tsx scripts/embed.ts",
     "eval:retrieval": "tsx scripts/retrieval-eval.ts",
     "explain:search": "tsx scripts/explain-search.ts",
-    "typecheck": "wrangler types && tsc",
+    "typecheck": "cf workers types && tsc",
     "typecheck:database": "tsc --noEmit --project tsconfig.database.json"
   },
   "dependencies": {
@@ -28,14 +28,16 @@
     "zod": "4.6.7"
   },
   "devDependencies": {
+    "@cloudflare/vite-plugin": "2.0.3",
     "@cloudflare/vitest-plugin": "1.10.2",
     "@types/node": "24.10.1",
     "@types/pg": "8.15.6",
     "auth": "1.7.30",
+    "cf": "1.1.0",
     "tsx": "4.20.6",
     "typescript": "7.0.2",
-    "vitest": "5.0.4",
-    "wrangler": "4.171.1"
+    "vite": "7.3.8",
+    "vitest": "5.0.4"
   },
   "overrides": {
     "workerd": "1.20261207.1"

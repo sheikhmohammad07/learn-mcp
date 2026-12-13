@@ -4,7 +4,8 @@ import { defineConfig } from "vitest/config";
 export default defineConfig({
   plugins: [
     cloudflareTest({
-      wrangler: { configPath: "./wrangler.jsonc" },
+      // Read cloudflare.config.ts, so tests run with the same bindings as dev and deploy.
+      config: true,
       // No test may reach Cloudflare or ask for a login. EMBEDDINGS=test makes
       // createEmbedder pick the deterministic offline embedder, so the AI
       // binding is never called.

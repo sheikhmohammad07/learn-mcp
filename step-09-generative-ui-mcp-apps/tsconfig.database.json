@@ -8,6 +8,7 @@
     "test/**/*.dbtest.ts",
     "src/sales.ts",
     "src/tenant-security.ts",
-    "worker-configuration.d.ts"
+    "cloudflare.config.ts",
+    ".cloudflare/types/**/*.d.ts"
   ]
 }
