@@ -1,0 +1,5 @@
+BETTER_AUTH_SECRET=replace-with-a-random-secret-of-at-least-32-characters
+BETTER_AUTH_URL=http://localhost:8787
+# Optional: HTTPS origins of company identity providers you trust, comma separated.
+# The server fetches an issuer URL an admin typed, so it only reads origins listed here.
+SSO_TRUSTED_IDP_ORIGINS=

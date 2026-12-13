@@ -1,0 +1,13 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "types": ["node"]
+  },
+  "include": [
+    "scripts/**/*.ts",
+    "test/**/*.dbtest.ts",
+    "src/sales.ts",
+    "src/tenant-security.ts",
+    "worker-configuration.d.ts"
+  ]
+}

@@ -135,7 +135,11 @@ Change the notes tools so each user only sees and changes their own notes, by pr
 
 ```text
 List the cf workers secrets update commands for the needed secrets, which I run in my own terminal and paste each value into, then deploy with cf deploy once I say they're set, and give me a checklist for connecting and signing in from claude.ai, Claude Desktop and ChatGPT.
+
+Before deploying, ask me to find my Cloudflare workers.dev subdomain, then set BETTER_AUTH_URL to https://learn-mcp-step-04.<my-subdomain>.workers.dev and generate a new BETTER_AUTH_SECRET of at least 32 random characters. Tell me the exact `wrangler secret put` commands so I can enter the values in my terminal without sharing them in chat. Then deploy only after I explicitly ask, and give me a checklist for connecting and signing in from claude.ai, Claude Desktop and ChatGPT.
 ```
+
+> **Manual setup:** the account owner supplies the workers.dev subdomain and enters both production values in Wrangler. For local development, copy `.dev.vars.example` to the ignored `.dev.vars` file and generate a different `BETTER_AUTH_SECRET`; never paste either secret into a Claude prompt or commit `.dev.vars`.
 
 > 💡 **Tip: test ChatGPT's sign-in on the deployed server.** ChatGPT identifies itself with a Client ID Metadata Document at `https://chatgpt.com/oauth/client.json`, which your auth server fetches. From `npm run dev` that fetch can get a bot-check page (HTTP 403) instead of the document, while the deployed Worker gets it fine. So you can try Claude locally, but test ChatGPT against your deployed `/mcp` URL.
 
@@ -146,6 +150,8 @@ Review the auth setup for security issues: token validation, redirect URIs, secr
 ```
 
 **9. Optional: add single sign-on for a client company.** You'll need a test identity provider, such as a free Okta developer account or Microsoft Entra ID.
+
+> **Credential handling:** Better Auth stores the OIDC client secret with the SSO provider in the auth database so it can sign users in. Use test IdP credentials for this bootcamp, protect D1 access and backups as secret-bearing, and never put the secret in a prompt, `NOTES.md` or a commit.
 
 ```text
 Read Better Auth's SSO plugin docs and the "sign in with your company (SSO)" section of the book's field guide F3. Add the @better-auth/sso plugin so a company can register its own OIDC (or SAML) identity provider and its staff sign in with their company accounts when they connect the server from Claude or ChatGPT. Keep our own rules for what each signed-in user may do, and explain how SSO and the connector's OAuth sign-in fit together. Then read the Enterprise-Managed Authorization docs linked in this step and write in NOTES.md how it differs from SSO, and what our auth server would need to accept an ID-JAG: check it against the identity provider's published keys, issuer, audience and expiry, map its subject (and email, for existing accounts) to a user and company, then issue our own token. Check whether Better Auth supports it yet, and build it only if it does.

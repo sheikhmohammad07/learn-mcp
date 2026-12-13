@@ -1,0 +1,97 @@
+{
+  "description": "Step 08 retrieval question set. Company slots are resolved to real company IDs with --shared-org/--enterprise-org or the EVAL_* environment variables, so the same questions run against the shared and the dedicated database.",
+  "questions": [
+    {
+      "id": "shared-discount-new-customer",
+      "company": "shared",
+      "question": "How much discount can a sales representative give a new customer on a first order?",
+      "expect": { "documentId": "discounts", "line": 3 }
+    },
+    {
+      "id": "shared-discount-approval",
+      "company": "shared",
+      "question": "A customer wants 25 percent off. Does the sales rep need approval before quoting?",
+      "expect": { "documentId": "discounts", "line": 5 }
+    },
+    {
+      "id": "shared-returns-window",
+      "company": "shared",
+      "question": "How many days can a customer return unused stock that is still in its box?",
+      "expect": { "documentId": "returns", "line": 3 }
+    },
+    {
+      "id": "shared-return-damaged",
+      "company": "shared",
+      "question": "How long do we accept a damaged item back, and who pays the shipping?",
+      "expect": { "documentId": "returns", "line": 5 }
+    },
+    {
+      "id": "shared-late-fee",
+      "company": "shared",
+      "question": "What fee do we charge on an invoice that is more than fifteen days overdue?",
+      "expect": { "documentId": "credit-terms", "line": 6 }
+    },
+    {
+      "id": "shared-offtopic",
+      "company": "shared",
+      "question": "What is the capital of France?",
+      "expect": "abstain"
+    },
+    {
+      "id": "enterprise-discount-new-customer",
+      "company": "enterprise",
+      "question": "How much discount can a sales representative give a new customer on a first order?",
+      "expect": { "documentId": "discounts", "line": 4 }
+    },
+    {
+      "id": "enterprise-discount-repeat",
+      "company": "enterprise",
+      "question": "How much off can a repeat customer get after six months of paying on time?",
+      "expect": { "documentId": "discounts", "line": 5 }
+    },
+    {
+      "id": "enterprise-returns-window",
+      "company": "enterprise",
+      "question": "How many days can a customer return unused stock that is still in its box?",
+      "expect": { "documentId": "returns", "line": 3 }
+    },
+    {
+      "id": "enterprise-account-hold",
+      "company": "enterprise",
+      "question": "How long can an invoice go unpaid before the account is put on hold?",
+      "expect": { "documentId": "credit-terms", "line": 5 }
+    },
+    {
+      "id": "enterprise-late-fee",
+      "company": "enterprise",
+      "question": "What fee do we charge on an invoice that is more than fifteen days overdue?",
+      "expect": { "documentId": "credit-terms", "line": 6 }
+    },
+    {
+      "id": "enterprise-offtopic",
+      "company": "enterprise",
+      "question": "What is the capital of France?",
+      "expect": "abstain"
+    }
+  ],
+  "products": [
+    {
+      "id": "product-p-102",
+      "company": "shared",
+      "question": "Do we stock SKU P-102, and what is it for?",
+      "expectSku": "P-102"
+    },
+    {
+      "id": "product-p-201",
+      "company": "shared",
+      "question": "What is product code P-201 used for?",
+      "expectSku": "P-201"
+    },
+    {
+      "id": "product-p-303",
+      "company": "shared",
+      "question": "Show me item P-303",
+      "expectSku": "P-303"
+    }
+  ]
+}

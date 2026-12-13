@@ -1,0 +1,517 @@
+import { env } from "cloudflare:workers";
+import { createMcpHandler, type StatelessMcpHandler } from "agents/mcp/server";
+import { McpServer } from "@modelcontextprotocol/server";
+import { z } from "zod";
+import { requireMcpAuth } from "@better-auth/mcp";
+import { auth, getOrganizationAdapter, issuer, resource } from "./auth";
+import { handleMcpCors } from "./mcp-cors";
+import { acceptInvitationPage, consentPage, selectCompanyPage, signInPage, ssoPage } from "./auth-pages";
+import {
+  companySSOSummaryResponse,
+  registerSSOProviderResponse,
+  type SSORegistrationDeps,
+} from "./sso-registration";
+import { listCompanyMembers } from "./tenant-security";
+import { resolveTenantContext, tenantKey, type TenantContext } from "./tenant";
+import { toolInputSchemas } from "./tool-input-schemas";
+import { withTenantDatabase } from "./tenant-db";
+import { answerBusinessQuestion, businessQuestions, compareSalesDesigns, createOrder, describeSalesSchema, getSalesSummary, listOrders } from "./sales";
+import { companySettingsSchema, defaultCompanySettings, getCompanySettings, saveCompanySettings, type CompanySettings } from "./company-settings";
+import { inviteCompanyMember, listMyCompanies, removeCompanyMember, requireCompanyAdmin, TenantToolError, type OrganizationManagementAdapter } from "./company-management";
+
+const rowSchema = z.record(z.string(), z.unknown());
+
+function errorResult(message: string) {
+  return { isError: true, content: [{ type: "text" as const, text: message }] };
+}
+
+function formatSchema(schema: { columns: Record<string, unknown>[]; constraints: Record<string, unknown>[] }): string {
+  const tables = new Map<string, string[]>();
+  for (const column of schema.columns) {
+    const name = `${String(column.table_schema)}.${String(column.table_name)}`;
+    const nullable = column.is_nullable === "NO" ? " NOT NULL" : " NULL";
+    const entry = `${String(column.column_name)} ${String(column.data_type)}${nullable}`;
+    tables.set(name, [...(tables.get(name) ?? []), entry]);
+  }
+
+  const tableLines = [...tables].map(([name, columns]) => `- ${name}: ${columns.join(", ")}`);
+  const constraintLines = schema.constraints.map((constraint) =>
+    `- ${String(constraint.table_schema)}.${String(constraint.table_name)}: ${String(constraint.constraint_type)} ${String(constraint.constraint_name)} — ${String(constraint.definition)}`,
+  );
+  return [
+    "Sales schema columns (NOT NULL marks required values):",
+    ...(tableLines.length ? tableLines : ["- No matching tables found."]),
+    "Keys and constraints (definitions show the key columns and foreign-key targets, including org_id):",
+    ...(constraintLines.length ? constraintLines : ["- No constraints found."]),
+  ].join("\n");
+}
+
+function formatRows(rows: Record<string, unknown>[]): string {
+  return rows.length ? JSON.stringify(rows, null, 2) : "No matching rows.";
+}
+
+async function databaseErrorResult(error: unknown) {
+  if (error instanceof z.ZodError) {
+    const issues = error.issues.map((issue) => `${issue.path.join(".") || "input"}: ${issue.message}`).join(" ");
+    return errorResult(`Invalid order. Correct the input and try again. ${issues}`);
+  }
+  if (error instanceof Error && error.message === "CUSTOMER_OR_PRODUCT_UNAVAILABLE") {
+    return errorResult("The customer or a product was not found for this company.");
+  }
+  if (error instanceof RangeError) return errorResult(error.message);
+  console.error("Sales database request failed.");
+  return errorResult("The sales database could not complete this request. Check the database connection and try again.");
+}
+
+function tenantOperationErrorResult(error: unknown) {
+  if (error instanceof TenantToolError) return errorResult(error.message);
+  if (error instanceof z.ZodError) {
+    const issues = error.issues.map((issue) => `${issue.path.join(".") || "input"}: ${issue.message}`).join(" ");
+    return errorResult(`Invalid company settings. ${issues}`);
+  }
+  console.error("Company administration request failed.");
+  return errorResult("The company operation could not be completed. Check the server configuration and try again.");
+}
+
+async function loadCompanySettings(tenant: TenantContext): Promise<CompanySettings> {
+  return withTenantDatabase(tenant, env, async (client) => {
+    const result = await client.query<{
+      currency: string;
+      fiscal_year_start_month: number;
+      sales_threshold: string;
+    }>(
+      `SELECT currency, fiscal_year_start_month, sales_threshold::text
+         FROM public.company_settings
+        WHERE org_id = $1`,
+      [tenant.orgId],
+    );
+    const row = result.rows[0];
+    if (!row) return defaultCompanySettings;
+    return companySettingsSchema.parse({
+      currency: row.currency.trim(),
+      fiscalYearStartMonth: Number(row.fiscal_year_start_month),
+      salesThreshold: Number(row.sales_threshold),
+    });
+  });
+}
+
+async function persistCompanySettings(tenant: TenantContext, settings: CompanySettings): Promise<CompanySettings> {
+  return withTenantDatabase(tenant, env, async (client) => {
+    const result = await client.query<{
+      currency: string;
+      fiscal_year_start_month: number;
+      sales_threshold: string;
+    }>(
+      `INSERT INTO public.company_settings
+         (org_id, currency, fiscal_year_start_month, sales_threshold, updated_at)
+       VALUES ($1, $2, $3, $4, now())
+       ON CONFLICT (org_id) DO UPDATE SET
+         currency = EXCLUDED.currency,
+         fiscal_year_start_month = EXCLUDED.fiscal_year_start_month,
+         sales_threshold = EXCLUDED.sales_threshold,
+         updated_at = now()
+       RETURNING currency, fiscal_year_start_month, sales_threshold::text`,
+      [tenant.orgId, settings.currency, settings.fiscalYearStartMonth, settings.salesThreshold],
+    );
+    const row = result.rows[0];
+    if (!row) throw new Error("Company settings were not saved.");
+    return companySettingsSchema.parse({
+      currency: row.currency.trim(),
+      fiscalYearStartMonth: Number(row.fiscal_year_start_month),
+      salesThreshold: Number(row.sales_threshold),
+    });
+  });
+}
+
+function createServer(tenant: TenantContext): McpServer {
+  const server = new McpServer(
+    { name: "stockroom-step-07", version: "1.0.0" },
+    { capabilities: {} },
+  );
+
+  server.registerTool(
+    "describe_schema",
+    {
+      title: "Describe the sales schema",
+      description: "Show the shared sales tables, columns, and key constraints used by the signed-in company's sales data. Use this to explain the schema; it returns metadata only, never business rows.",
+      inputSchema: toolInputSchemas.describe_schema,
+      outputSchema: z.object({ columns: z.array(rowSchema), constraints: z.array(rowSchema) }),
+      annotations: { title: "Describe sales schema", readOnlyHint: true, destructiveHint: false },
+    },
+    async () => {
+      try {
+        const schema = await withTenantDatabase(tenant, env, describeSalesSchema);
+        return {
+          content: [{ type: "text", text: formatSchema(schema) }],
+          structuredContent: schema,
+        };
+      } catch (error) {
+        return databaseErrorResult(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    "answer_business_question",
+    {
+      title: "Answer a sales question",
+      description: "Answer one named sales question using a reviewed, parameterized query for the signed-in company. Choose a question from the list; arbitrary SQL is never accepted.",
+      inputSchema: toolInputSchemas.answer_business_question,
+      outputSchema: z.object({ rows: z.array(rowSchema) }),
+      annotations: { title: "Answer business question", readOnlyHint: true, destructiveHint: false },
+    },
+    async ({ question, year }) => {
+      try {
+        const rows = await withTenantDatabase(tenant, env, (client) => answerBusinessQuestion(client, tenant.orgId, question, year));
+        return {
+          content: [{ type: "text", text: `${question} for ${year} (${rows.length} row${rows.length === 1 ? "" : "s"}):\n${formatRows(rows)}` }],
+          structuredContent: { rows },
+        };
+      } catch (error) {
+        return databaseErrorResult(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    "compare_designs",
+    {
+      title: "Compare flat and normalized sales",
+      description: "Run one named sales question against the original flat import and the normalized tables for the signed-in company and a calendar year. Use this to check whether normalization preserved the answer; inspect the returned differences and anomalies when the two results disagree. Arbitrary SQL is never accepted.",
+      inputSchema: toolInputSchemas.compare_designs,
+      outputSchema: z.object({
+        question: z.enum(businessQuestions),
+        flat: z.array(rowSchema),
+        normalized: z.array(rowSchema),
+        differences: z.object({ flatOnly: z.array(rowSchema), normalizedOnly: z.array(rowSchema) }),
+        matches: z.boolean(),
+        anomalies: z.array(z.string()),
+      }),
+      annotations: { title: "Compare sales designs", readOnlyHint: true, destructiveHint: false },
+    },
+    async ({ question, year }) => {
+      try {
+        const comparison = await withTenantDatabase(tenant, env, (client) => compareSalesDesigns(client, tenant.orgId, question, year));
+        return {
+          content: [{ type: "text", text: `${question} comparison for ${year}:\n${JSON.stringify(comparison, null, 2)}` }],
+          structuredContent: comparison,
+        };
+      } catch (error) {
+        return databaseErrorResult(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    "list_orders",
+    {
+      title: "List company orders",
+      description: "List this company's orders with optional half-open date range, customer, and product filters. Results use stable cursor pagination; continue with nextCursor until hasMore is false.",
+      inputSchema: toolInputSchemas.list_orders,
+      outputSchema: z.object({
+        orders: z.array(rowSchema),
+        hasMore: z.boolean(),
+        nextCursor: z.string().nullable(),
+        pageRevenue: z.string(),
+      }),
+      annotations: { title: "List company orders", readOnlyHint: true, destructiveHint: false },
+    },
+    async ({ fromDate, toDate, customerId, productId, pageSize, cursor }) => {
+      try {
+        const result = await withTenantDatabase(tenant, env, (client) => listOrders(client, tenant.orgId, {
+          fromDate, toDate, customerId, productId, limit: pageSize, cursor,
+        }));
+        return {
+          content: [{ type: "text", text: `Orders (${result.orders.length} on this page; revenue ${result.pageRevenue}):\n${formatRows(result.orders)}` }],
+          structuredContent: result,
+        };
+      } catch (error) {
+        return databaseErrorResult(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    "get_sales_summary",
+    {
+      title: "Summarize company sales",
+      description: "Summarize this company's sales over a date range by month, product, or customer. The end date is exclusive; monthly totals reuse the monthly-revenue query, and each grouping is capped at 100 rows.",
+      inputSchema: toolInputSchemas.get_sales_summary,
+      outputSchema: z.object({ rows: z.array(rowSchema) }),
+      annotations: { title: "Summarize company sales", readOnlyHint: true, destructiveHint: false },
+    },
+    async ({ fromDate, toDate, groupBy }) => {
+      try {
+        const rows = await withTenantDatabase(tenant, env, (client) =>
+          getSalesSummary(client, tenant.orgId, fromDate, toDate, groupBy));
+        return {
+          content: [{ type: "text", text: `${groupBy} sales from ${fromDate} to ${toDate}:\n${formatRows(rows)}` }],
+          structuredContent: { rows },
+        };
+      } catch (error) {
+        return databaseErrorResult(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    "create_order",
+    {
+      title: "Create a company order",
+      description: "Create an order for a customer in the signed-in company. Product prices are read from the current catalog and copied to the order lines. The order and all lines commit together or not at all.",
+      inputSchema: toolInputSchemas.create_order,
+      outputSchema: z.object({ orderId: z.string(), orderDate: z.string(), lineCount: z.number().int(), total: z.string() }),
+      annotations: { title: "Create a company order", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    },
+    async ({ customerId, orderDate, items }) => {
+      try {
+        const input = { customerId, orderDate: orderDate ?? new Date().toISOString().slice(0, 10), items };
+        const result = await withTenantDatabase(tenant, env, (client) => createOrder(client, tenant.orgId, input));
+        return {
+          content: [{ type: "text", text: `Created order ${result.orderId} with ${result.lineCount} line(s), total ${result.total}.` }],
+          structuredContent: result,
+        };
+      } catch (error) {
+        return databaseErrorResult(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    "list_company_members",
+    {
+      title: "List company members",
+      description: "List members of the signed-in company from the auth database. Available only to company admins.",
+      inputSchema: toolInputSchemas.list_company_members,
+      outputSchema: z.object({ members: z.array(z.object({ userId: z.string(), name: z.string(), email: z.string(), role: z.string() })) }),
+      annotations: { title: "List company members", readOnlyHint: true, destructiveHint: false },
+    },
+    async ({ limit }) => {
+      if (tenant.role !== "admin") {
+        return errorResult("Forbidden: only a company admin may list company members.");
+      }
+      const result = await listCompanyMembers(env.AUTH_DB, tenant, limit);
+      if (result.isError) return result;
+      return {
+        content: [{ type: "text", text: `Company members (${result.members.length}):\n${JSON.stringify(result.members, null, 2)}` }],
+        structuredContent: { members: result.members },
+      };
+    },
+  );
+
+  server.registerTool(
+    "list_my_companies",
+    {
+      title: "List my companies",
+      description: "List the companies where the signed-in user is a member and identify this token's company. A token speaks for one company for its whole life; reconnect and choose another company to work there.",
+      inputSchema: toolInputSchemas.list_my_companies,
+      outputSchema: z.object({
+        companies: z.array(z.object({ id: z.string(), name: z.string(), isCurrent: z.boolean() })),
+        message: z.string(),
+      }),
+      annotations: { title: "List my companies", readOnlyHint: true, destructiveHint: false },
+    },
+    async () => {
+      try {
+        const adapter = await getOrganizationAdapter();
+        const result = await listMyCompanies(adapter as unknown as OrganizationManagementAdapter, tenant);
+        return {
+          content: [{ type: "text", text: `${result.message}\n${result.companies.map((company) => `${company.isCurrent ? "Current: " : ""}${company.name} (${company.id})`).join("\n") || "No companies found."}` }],
+          structuredContent: result,
+        };
+      } catch (error) {
+        return tenantOperationErrorResult(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    "get_company_settings",
+    {
+      title: "Get company settings",
+      description: "Read the signed-in company's currency, fiscal year start month, and sales alert threshold.",
+      inputSchema: toolInputSchemas.get_company_settings,
+      outputSchema: z.object({ settings: companySettingsSchema }),
+      annotations: { title: "Get company settings", readOnlyHint: true, destructiveHint: false },
+    },
+    async () => {
+      try {
+        const settings = await getCompanySettings(tenant, env.SETTINGS_KV, () => loadCompanySettings(tenant));
+        return {
+          content: [{ type: "text", text: `Company settings: ${JSON.stringify(settings)}` }],
+          structuredContent: { settings },
+        };
+      } catch (error) {
+        return tenantOperationErrorResult(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    "update_company_settings",
+    {
+      title: "Update company settings",
+      description: "Update the signed-in company's currency, fiscal year start month, and sales alert threshold. Available only to company admins.",
+      inputSchema: toolInputSchemas.update_company_settings,
+      outputSchema: z.object({ settings: companySettingsSchema }),
+      annotations: { title: "Update company settings", readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async ({ currency, fiscalYearStartMonth, salesThreshold }) => {
+      try {
+        requireCompanyAdmin(tenant);
+        const settings = await saveCompanySettings(
+          tenant,
+          env.SETTINGS_KV,
+          { currency, fiscalYearStartMonth, salesThreshold },
+          (value) => persistCompanySettings(tenant, value),
+        );
+        return {
+          content: [{ type: "text", text: `Updated company settings: ${JSON.stringify(settings)}` }],
+          structuredContent: { settings },
+        };
+      } catch (error) {
+        return tenantOperationErrorResult(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    "invite_member",
+    {
+      title: "Invite a company member",
+      description: "Create a member invitation for the signed-in company. Available only to company admins. No email is sent; share the returned acceptance link. The invitee must sign in with a verified email that matches the invitation.",
+      inputSchema: toolInputSchemas.invite_member,
+      outputSchema: z.object({ invitationId: z.string(), email: z.email(), expiresAt: z.string(), acceptUrl: z.string() }),
+      annotations: { title: "Invite company member", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    },
+    async ({ email }) => {
+      try {
+        requireCompanyAdmin(tenant);
+        const context = await auth.$context;
+        const inviter = await context.internalAdapter.findUserById(tenant.userId);
+        if (!inviter) return errorResult("Forbidden (403): the signed-in user could not be verified.");
+        const adapter = await getOrganizationAdapter();
+        const invitation = await inviteCompanyMember(
+          adapter as unknown as OrganizationManagementAdapter,
+          tenant,
+          inviter,
+          email,
+        );
+        const acceptUrl = new URL("/accept-invitation", env.BETTER_AUTH_URL);
+        acceptUrl.searchParams.set("invitationId", invitation.id);
+        const result = {
+          invitationId: invitation.id,
+          email: invitation.email,
+          expiresAt: new Date(invitation.expiresAt).toISOString(),
+          acceptUrl: acceptUrl.toString(),
+        };
+        return {
+          content: [{ type: "text", text: `Created a member invitation for ${result.email}. No email was sent; share this link with the invitee: ${result.acceptUrl}` }],
+          structuredContent: result,
+        };
+      } catch (error) {
+        return tenantOperationErrorResult(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    "remove_member",
+    {
+      title: "Remove a company member",
+      description: "Remove the named email from the signed-in company. Available only to company admins. A removed member's next MCP call is rejected after membership is rechecked.",
+      inputSchema: toolInputSchemas.remove_member,
+      outputSchema: z.object({ email: z.email(), removed: z.literal(true) }),
+      annotations: { title: "Remove company member", readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+    },
+    async ({ email }) => {
+      try {
+        const adapter = await getOrganizationAdapter();
+        const result = await removeCompanyMember(adapter as unknown as OrganizationManagementAdapter, tenant, email);
+        return {
+          content: [{ type: "text", text: `Removed ${result.email} from this company. Their next MCP request is denied.` }],
+          structuredContent: { email: result.email, removed: true as const },
+        };
+      } catch (error) {
+        return tenantOperationErrorResult(error);
+      }
+    },
+  );
+
+  return server;
+}
+
+export function makeMcpHandler(tenant: TenantContext): StatelessMcpHandler {
+  let requestHandler: StatelessMcpHandler;
+  requestHandler = createMcpHandler(() => createServer(tenant), {
+    route: "/mcp",
+    legacy: "reject",
+    corsOptions: { exposeHeaders: "mcp-session-id, WWW-Authenticate" },
+    allowedOriginHostnames: ["claude.ai", "chatgpt.com", "localhost", "127.0.0.1", "[::1]", new URL(issuer).hostname],
+    authContext: { props: tenant },
+  });
+  return requestHandler;
+}
+
+const authenticatedMcpHandler = requireMcpAuth(
+  auth,
+  async (request, claims) => {
+    const userId = claims.sub;
+    const orgId = claims.org_id;
+    if (typeof userId !== "string" || typeof orgId !== "string") {
+      return Response.json({ error: "The access token has no user or company identity." }, { status: 403 });
+    }
+
+    const tenant = await resolveTenantContext(env.AUTH_DB, claims);
+    if (!tenant) {
+      return Response.json({ error: "This user is no longer a member of the selected company." }, { status: 403 });
+    }
+
+    const token = (request.headers.get("authorization") ?? "").slice("Bearer ".length);
+    const scopes = typeof claims.scope === "string" ? claims.scope.split(" ").filter(Boolean) : [];
+    const handler = makeMcpHandler(tenant);
+    return handler.fetch(request, {
+      authInfo: {
+        token,
+        clientId: typeof claims.client_id === "string" ? claims.client_id : "mcp-client",
+        scopes,
+        ...(typeof claims.exp === "number" ? { expiresAt: claims.exp } : {}),
+        resource: new URL(resource),
+        extra: { props: tenant },
+      },
+    });
+  },
+  { issuer, resource, requiredScopes: ["mcp:tools"] },
+);
+
+const protectedMcpHandler = (request: Request): Promise<Response> =>
+  handleMcpCors(request, new URL(issuer).hostname, authenticatedMcpHandler);
+
+const ssoRegistrationDeps: SSORegistrationDeps = {
+  database: env.AUTH_DB,
+  spEntityId: new URL("/api/auth/sso/saml2/sp", issuer).toString(),
+  getSession: async (headers) => {
+    const result = await auth.api.getSession({ headers });
+    if (!result || !result.session || !result.user) return null;
+    return {
+      user: { id: result.user.id },
+      session: { activeOrganizationId: result.session.activeOrganizationId ?? null },
+    };
+  },
+  registerProvider: (input) => auth.api.registerSSOProvider(input),
+};
+
+export default {
+  fetch(request: Request, workerEnv: Env, ctx: ExecutionContext): Promise<Response> {
+    const path = new URL(request.url).pathname;
+    if (path === "/mcp") return protectedMcpHandler(request);
+    if (request.method === "GET" && path === "/sign-in") return Promise.resolve(signInPage());
+    if (request.method === "GET" && path === "/accept-invitation") return Promise.resolve(acceptInvitationPage());
+    if (request.method === "GET" && path === "/consent") return Promise.resolve(consentPage());
+    if (request.method === "GET" && path === "/select-company") return Promise.resolve(selectCompanyPage());
+    if (request.method === "GET" && path === "/sso") return Promise.resolve(ssoPage());
+    if (request.method === "GET" && path === "/sso/company") return companySSOSummaryResponse(ssoRegistrationDeps, request);
+    if (request.method === "POST" && path === "/sso/register") return registerSSOProviderResponse(ssoRegistrationDeps, request);
+    return auth.handler(request);
+  },
+} satisfies ExportedHandler<Env>;

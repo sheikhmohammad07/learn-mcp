@@ -1,0 +1,13 @@
+# Owner connections for migrations and seeding only. DATABASE_URL is the shared dev branch.
+# db:migrate:all reads tenant binding names from AUTH_DB and expects one matching URL per binding.
+DATABASE_URL=postgresql://neondb_owner:password@step-07-dev-host/neondb?sslmode=require
+PRODUCTION_DATABASE_URL=postgresql://neondb_owner:password@step-07-host/neondb?sslmode=require
+# Dedicated tenant: suffix matches its database_binding_name in AUTH_DB.
+DATABASE_URL_HYPERDRIVE_ENTERPRISE_STOCKROOM=postgresql://neondb_owner:password@enterprise-dev-host/neondb?sslmode=require
+PRODUCTION_DATABASE_URL_HYPERDRIVE_ENTERPRISE_STOCKROOM=postgresql://neondb_owner:password@enterprise-host/neondb?sslmode=require
+# Set when running migrations to provision each database's connector login.
+CONNECTOR_DATABASE_PASSWORD=replace-with-a-random-password
+CONNECTOR_DATABASE_PASSWORD_HYPERDRIVE_ENTERPRISE_STOCKROOM=replace-with-a-different-random-password
+# Production connector URLs for `wrangler hyperdrive create ... --caching-disabled`.
+PRODUCTION_CONNECTOR_URL=postgresql://stockroom_step_07_connector:password@step-07-host/neondb?sslmode=require
+PRODUCTION_CONNECTOR_URL_HYPERDRIVE_ENTERPRISE_STOCKROOM=postgresql://stockroom_step_07_connector:password@enterprise-host/neondb?sslmode=require

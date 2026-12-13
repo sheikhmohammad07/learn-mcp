@@ -1,0 +1,32 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "learn-mcp-step-04",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-08",
+  "compatibility_flags": ["fetch_redirect_error"],
+  "secrets": {
+    "required": ["BETTER_AUTH_SECRET", "BETTER_AUTH_URL"]
+  },
+  "vars": {
+    // HTTPS origins of company identity providers the server may fetch
+    // discovery documents from. Empty by default; override it in .dev.vars
+    // or with `wrangler secret put SSO_TRUSTED_IDP_ORIGINS`.
+    "SSO_TRUSTED_IDP_ORIGINS": ""
+  },
+  "alias": {
+    "zod/v4": "zod"
+  },
+  "kv_namespaces": [
+    {
+      "binding": "NOTES",
+      "id": "a7ff38b5b05d4f81b0fe378360ba9846"
+    }
+  ],
+  "d1_databases": [
+    {
+      "binding": "AUTH_DB",
+      "database_name": "learn-mcp-step-04-auth",
+      "database_id": "b1d0acc7-bd24-4b50-a472-be111a9b233f"
+    }
+  ]
+}
