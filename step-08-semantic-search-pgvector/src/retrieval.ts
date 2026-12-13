@@ -127,6 +127,36 @@ export type PolicyPassageMatch = {
   similarity: number;
 };
 
+/**
+ * The policy search query, shared with `npm run explain:search` so the plan
+ * that script prints is the plan the tool runs. $1 company, $2 question
+ * vector, $3 model, $4 threshold.
+ */
+export const POLICY_SEARCH_SQL = `SELECT p.document_id, d.title, p.line, p.content,
+           1 - (p.embedding <=> $2::vector) AS similarity
+      FROM public.policy_passages p
+      JOIN public.policy_documents d
+        ON d.org_id = p.org_id AND d.document_id = p.document_id
+     WHERE p.org_id = $1
+       AND p.embedding_model = $3
+       AND 1 - (p.embedding <=> $2::vector) >= $4
+     ORDER BY p.embedding <=> $2::vector
+     LIMIT ${POLICY_RESULT_LIMIT}`;
+
+/** The product search query, shared with `npm run explain:search`. */
+export const PRODUCT_SEARCH_SQL = `SELECT p.product_id::text AS product_id, p.product_sku, p.product_name,
+           p.list_price::numeric(12,2)::text AS list_price, c.category_name,
+           coalesce(p.description, '') AS description,
+           1 - (p.description_embedding <=> $2::vector) AS similarity
+      FROM public.products p
+      JOIN public.categories c USING (org_id, category_id)
+     WHERE p.org_id = $1
+       AND p.description_embedding IS NOT NULL
+       AND p.description_embedding_model = $3
+       AND 1 - (p.description_embedding <=> $2::vector) >= $4
+     ORDER BY p.description_embedding <=> $2::vector
+     LIMIT $5`;
+
 export type PolicySearch = {
   /** True when nothing was close enough to answer, so the model must say so. */
   abstained: boolean;
@@ -262,6 +292,10 @@ export async function searchPolicyPassages(
   model: string,
   threshold = policySimilarityThreshold(model),
 ): Promise<PolicySearch> {
+  // Row-level security and the model filter run after an HNSW graph walk, so
+  // ask pgvector to keep walking until this company has enough rows instead of
+  // returning fewer than asked. Harmless while the planner chooses a seq scan.
+  await client.query("SET LOCAL hnsw.iterative_scan = relaxed_order");
   const result = await client.query<{
     document_id: string;
     title: string;
@@ -269,16 +303,7 @@ export async function searchPolicyPassages(
     content: string;
     similarity: number;
   }>(
-    `SELECT p.document_id, d.title, p.line, p.content,
-            1 - (p.embedding <=> $2::vector) AS similarity
-       FROM public.policy_passages p
-       JOIN public.policy_documents d
-         ON d.org_id = p.org_id AND d.document_id = p.document_id
-      WHERE p.org_id = $1
-        AND p.embedding_model = $3
-        AND 1 - (p.embedding <=> $2::vector) >= $4
-      ORDER BY p.embedding <=> $2::vector
-      LIMIT ${POLICY_RESULT_LIMIT}`,
+    POLICY_SEARCH_SQL,
     [orgId, vectorLiteral(questionVector, model), model, threshold],
   );
 
@@ -315,6 +340,9 @@ export async function findProductsByMeaning(
     throw new RangeError("Ask for between 1 and 10 products.");
   }
 
+  // Same reason as the policy search: filters are applied after the graph
+  // walk, so keep asking for more candidates until the limit is filled.
+  await client.query("SET LOCAL hnsw.iterative_scan = relaxed_order");
   const result = await client.query<{
     product_id: string;
     product_sku: string;
@@ -324,18 +352,7 @@ export async function findProductsByMeaning(
     description: string;
     similarity: number;
   }>(
-    `SELECT p.product_id::text AS product_id, p.product_sku, p.product_name,
-            p.list_price::numeric(12,2)::text AS list_price, c.category_name,
-            coalesce(p.description, '') AS description,
-            1 - (p.description_embedding <=> $2::vector) AS similarity
-       FROM public.products p
-       JOIN public.categories c USING (org_id, category_id)
-      WHERE p.org_id = $1
-        AND p.description_embedding IS NOT NULL
-        AND p.description_embedding_model = $3
-        AND 1 - (p.description_embedding <=> $2::vector) >= $4
-      ORDER BY p.description_embedding <=> $2::vector
-      LIMIT $5`,
+    PRODUCT_SEARCH_SQL,
     [orgId, vectorLiteral(questionVector, model), model, productSimilarityThreshold(model), limit],
   );
 

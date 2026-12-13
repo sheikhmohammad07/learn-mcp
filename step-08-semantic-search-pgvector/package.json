@@ -13,6 +13,7 @@
     "db:seed": "tsx scripts/seed-company.ts",
     "embed": "tsx scripts/embed.ts",
     "eval:retrieval": "tsx scripts/retrieval-eval.ts",
+    "explain:search": "tsx scripts/explain-search.ts",
     "typecheck": "wrangler types && tsc",
     "typecheck:database": "tsc --noEmit --project tsconfig.database.json"
   },

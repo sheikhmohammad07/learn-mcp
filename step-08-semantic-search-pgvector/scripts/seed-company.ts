@@ -99,17 +99,20 @@ export async function seedCompany(client: Client, targetOrgId: string): Promise<
 async function main() {
   const args = process.argv.slice(2);
   const productionTarget = args.includes("--production");
-  const targetOrgId = args.filter((argument) => argument !== "--production")[0]?.trim();
+  const database = args.find((argument) => argument.startsWith("--database="))?.slice("--database=".length)
+    ?? (productionTarget ? "PRODUCTION_DATABASE_URL" : "DATABASE_URL");
+  const targetOrgId = args
+    .filter((argument) => argument !== "--production" && !argument.startsWith("--database="))[0]?.trim();
   if (!targetOrgId || targetOrgId === "demo-stockroom") {
-    throw new Error("Pass your signed-in company ID: npm run db:seed -- [--production] <org-id>");
+    throw new Error("Pass your signed-in company ID: npm run db:seed -- [--production] [--database=<setting>] <org-id>");
   }
 
-  const client = new PgClient({ connectionString: await requireSetting(productionTarget ? "PRODUCTION_DATABASE_URL" : "DATABASE_URL") });
+  const client = new PgClient({ connectionString: await requireSetting(database) });
   client.on("error", () => console.error("Seed database connection reported an error."));
   await client.connect();
   try {
     await seedCompany(client, targetOrgId);
-    console.log("Copied the demo sales dataset to the requested company.");
+    console.log(`Copied the demo sales dataset to the requested company in ${database}.`);
   } finally {
     await client.end();
   }
