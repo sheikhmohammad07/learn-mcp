@@ -8,7 +8,7 @@ import { bindings, defineConfig } from "cf/config";
 export default defineConfig({
 	worker: {
 		name: "learn-mcp-step-09",
-		compatibilityDate: "2026-12-14",
+		compatibilityDate: "2026-12-13",
 		compatibilityFlags: [
 			"fetch_redirect_error",
 		],

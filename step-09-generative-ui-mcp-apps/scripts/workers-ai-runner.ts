@@ -5,7 +5,7 @@ import type { EmbeddingModelRunner } from "../src/embeddings";
  *
  * The Worker itself uses its `AI` binding, but a Node script has no binding, so
  * it calls the REST API with a token. The token lives in the git-ignored
- * .migration.vars and is named WORKERS_AI_API_TOKEN so the CLI never picks it
+ * .migration.vars and is named WORKERS_AI_API_TOKEN so Wrangler never picks it
  * up for a deploy.
  */
 export function workersAiRunner(accountId: string, token: string): EmbeddingModelRunner {
