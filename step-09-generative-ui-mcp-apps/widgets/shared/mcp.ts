@@ -1,5 +1,6 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useApp, useHostStyleVariables } from "@modelcontextprotocol/ext-apps/react";
+import type { McpUiHostContext } from "@modelcontextprotocol/ext-apps";
 
 export type WidgetToolResult = {
   isError?: boolean;
@@ -24,6 +25,24 @@ export function useMcpWidget(name: string) {
     },
   });
   useHostStyleVariables(state.app, state.app?.getHostContext());
+  useEffect(() => {
+    const app = state.app;
+    if (!app) return;
+    const applyInsets = (context: McpUiHostContext | undefined) => {
+      const insets = context?.safeAreaInsets;
+      const root = document.documentElement;
+      root.style.setProperty("--host-safe-area-top", `${insets?.top ?? 0}px`);
+      root.style.setProperty("--host-safe-area-right", `${insets?.right ?? 0}px`);
+      root.style.setProperty("--host-safe-area-bottom", `${insets?.bottom ?? 0}px`);
+      root.style.setProperty("--host-safe-area-left", `${insets?.left ?? 0}px`);
+    };
+    applyInsets(app.getHostContext());
+    const onHostContextChanged = (context: Parameters<NonNullable<typeof app.onhostcontextchanged>>[0]) => {
+      applyInsets({ ...app.getHostContext(), ...context });
+    };
+    app.addEventListener("hostcontextchanged", onHostContextChanged);
+    return () => app.removeEventListener("hostcontextchanged", onHostContextChanged);
+  }, [state.app]);
 
   return {
     ...state,

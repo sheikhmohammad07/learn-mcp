@@ -166,7 +166,10 @@ export async function listOrders(client: Client, orgId: string, filters: OrderFi
   const limitParam = add(filters.limit + 1);
   const result = await client.query(
     `SELECT o.order_id::text AS order_id, o.order_date::text AS order_date,
-            o.customer_id::text AS customer_id, c.customer_name,
+            o.customer_id::text AS customer_id,
+            CASE WHEN char_length(c.customer_name) > 256
+                 THEN left(c.customer_name, 255) || '…'
+                 ELSE c.customer_name END AS customer_name,
             count(i.line_number)::integer AS item_count,
             coalesce(sum(i.quantity * i.unit_price), 0)::numeric(12,2)::text AS total
        FROM orders o

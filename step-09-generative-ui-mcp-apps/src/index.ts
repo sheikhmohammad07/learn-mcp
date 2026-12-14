@@ -262,7 +262,10 @@ function createServer(tenant: TenantContext): McpServer {
           fromDate, toDate, customerId, productId, limit: pageSize, cursor,
         }));
         return {
-          content: [{ type: "text", text: `Orders (${result.orders.length} on this page; revenue ${result.pageRevenue}):\n${formatRows(result.orders)}` }],
+          content: [{
+            type: "text",
+            text: `Orders (${result.orders.length} on this page; page revenue ${result.pageRevenue}).\n${formatRows(result.orders.slice(0, 5))}${result.orders.length > 5 ? `\n…and ${result.orders.length - 5} more on this page.` : ""}${result.hasMore ? " Use the next cursor to continue." : ""}`,
+          }],
           structuredContent: result,
         };
       } catch (error) {
