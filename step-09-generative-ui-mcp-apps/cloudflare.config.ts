@@ -22,18 +22,14 @@ export default defineConfig({
 				name: "learn-mcp-step-09-auth",
 				id: "3440ae8b-5eda-4c23-9b83-c7e2b3e995ec",
 			}),
-			// TODO(step-09): these two still point at step-08's Hyperdrive configs.
-			// Create step-09's own configs in your terminal (the request holds the
-			// database password) and replace both ids before the first deploy.
-			// See docs/cloudflare-cli-with-your-agent.md, Hyperdrive.
 			HYPERDRIVE: bindings.hyperdrive({
-				id: "4c00b3ddaaf0433db9f76b98b97f0171",
+				id: "551900fdaac64a3eaf7e99965516dbea",
 				dev: {
 					connectionString: "postgresql://test:test@127.0.0.1:5432/learn_mcp_test",
 				},
 			}),
 			HYPERDRIVE_ENTERPRISE_STOCKROOM: bindings.hyperdrive({
-				id: "76f767d37c6d44e890d21951de307a36",
+				id: "dd21ad1f4d0b4dca96709555751ad6c2",
 				dev: {
 					connectionString: "postgresql://test:test@127.0.0.1:5432/learn_mcp_test",
 				},
