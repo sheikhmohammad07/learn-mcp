@@ -8,11 +8,11 @@ PRODUCTION_DATABASE_URL_HYPERDRIVE_ENTERPRISE_STOCKROOM=postgresql://neondb_owne
 # Set when running migrations to provision each database's connector login.
 CONNECTOR_DATABASE_PASSWORD=replace-with-a-random-password
 CONNECTOR_DATABASE_PASSWORD_HYPERDRIVE_ENTERPRISE_STOCKROOM=replace-with-a-different-random-password
-# Production connector URLs for `wrangler hyperdrive create ... --caching-disabled`.
+# Production connector URLs for `cf hyperdrive create ... --caching-disabled`.
 PRODUCTION_CONNECTOR_URL=postgresql://stockroom_step_09_connector:password@step-09-host/neondb?sslmode=require
 PRODUCTION_CONNECTOR_URL_HYPERDRIVE_ENTERPRISE_STOCKROOM=postgresql://stockroom_step_09_connector:password@enterprise-step-09-host/neondb?sslmode=require
 # `npm run embed` calls Workers AI from this machine. The token must be named
-# WORKERS_AI_API_TOKEN, not CLOUDFLARE_API_TOKEN: Wrangler reads the latter and
+# WORKERS_AI_API_TOKEN, not CLOUDFLARE_API_TOKEN: the CLI reads the latter and
 # would use it for deploys too. Give it Workers AI Read and Edit.
 CLOUDFLARE_ACCOUNT_ID=replace-with-your-cloudflare-account-id
 WORKERS_AI_API_TOKEN=replace-with-a-workers-ai-api-token

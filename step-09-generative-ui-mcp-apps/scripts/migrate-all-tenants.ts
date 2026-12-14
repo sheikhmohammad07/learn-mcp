@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { Client } from "pg";
 import { readSetting, readSettingNames, requireSetting } from "./database-config";
@@ -34,16 +35,20 @@ function findTenantRows(value: unknown): TenantRoute[] | null {
 }
 
 function listTenantRoutes(): TenantRoute[] {
-  const wranglerCli = fileURLToPath(new URL("../node_modules/wrangler/bin/wrangler.js", import.meta.url));
+  const config = readFileSync(new URL("../cloudflare.config.ts", import.meta.url), "utf8");
+  const authBinding = config.match(/AUTH_DB\s*:\s*bindings\.d1\s*\(\s*\{([\s\S]*?)\}\s*\)/);
+  const databaseId = authBinding?.[1].match(/\bid\s*:\s*["']([0-9a-f-]{36})["']/i)?.[1];
+  if (!databaseId) throw new Error("Could not find the AUTH_DB ID in cloudflare.config.ts.");
+  const cfCli = fileURLToPath(new URL("../node_modules/cf/bin/cf", import.meta.url));
   const output = execFileSync(process.execPath, [
-    wranglerCli, "d1", "execute", "AUTH_DB", "--remote", "--json",
-    "--command", "SELECT DISTINCT tier, database_binding_name FROM tenants ORDER BY tier, database_binding_name",
+    cfCli, "d1", "query", databaseId,
+    "--sql", "SELECT DISTINCT tier, database_binding_name FROM tenants ORDER BY tier, database_binding_name",
   ], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
   let parsed: unknown;
   try {
     parsed = JSON.parse(output);
   } catch {
-    throw new Error("Wrangler did not return JSON while reading tenant routes from AUTH_DB.");
+    throw new Error("cf did not return JSON while reading tenant routes from AUTH_DB.");
   }
   const rows = findTenantRows(parsed);
   if (!rows) throw new Error("Could not find tenant routes in the AUTH_DB query result.");
