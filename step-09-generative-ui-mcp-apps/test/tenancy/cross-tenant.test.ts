@@ -119,9 +119,14 @@ async function callMcp(method: string, params: Record<string, unknown> = {}, ten
     result?: {
       resources?: unknown[];
       prompts?: unknown[];
+      contents?: Array<{ uri?: string; mimeType?: string; text?: string }>;
       content?: Array<{ type?: string; text?: string }>;
       isError?: boolean;
-      tools?: Array<{ name: string; annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean; idempotentHint?: boolean } }>;
+      tools?: Array<{
+        name: string;
+        annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean; idempotentHint?: boolean };
+        _meta?: { ui?: { resourceUri?: string; visibility?: string[] } };
+      }>;
     };
     error?: { message?: string };
   } };
@@ -160,6 +165,8 @@ describe("Step 09 cross-tenant matrix", () => {
       list_orders: {},
       get_sales_summary: { fromDate: "2026-01-01", toDate: "2026-02-01", groupBy: "month" },
       create_order: { customerId: "10", items: [{ productId: "30", quantity: 1 }] },
+      open_order_form: {},
+      search_order_options: { kind: "customer", query: "Acme" },
       list_company_members: { limit: 50 },
       list_my_companies: {},
       get_company_settings: {},
@@ -201,7 +208,6 @@ describe("Step 09 cross-tenant matrix", () => {
 
   it("rejects guessed note/resource URIs and company-B prompts through MCP", async () => {
     const attempts: Array<[string, Record<string, unknown>]> = [
-      ["resources/list", {}],
       ["resources/read", { uri: "notes://company-b-enterprise/private" }],
       ["resources/read", { uri: "stockroom://company-b-enterprise/orders/200" }],
       ["prompts/list", {}],
@@ -209,8 +215,14 @@ describe("Step 09 cross-tenant matrix", () => {
     ];
     for (const [method, params] of attempts) {
       const result = await callMcp(method, params);
-      expect(result.response.status, result.text).toBe(404);
-      expect(result.payload.error?.message).toBe("Method not found");
+      if (method === "resources/read") {
+        expect(result.response.status, result.text).toBe(200);
+        expect(result.payload.error?.code).toBe(-32602);
+        expect(result.payload.error?.message).toMatch(/^Resource not found:/);
+      } else {
+        expect(result.response.status, result.text).toBe(404);
+        expect(result.payload.error?.message).toBe("Method not found");
+      }
       expect(result.text).not.toContain("B secret customer");
     }
   });
@@ -224,6 +236,38 @@ describe("Step 09 cross-tenant matrix", () => {
       expect(tool?.annotations?.readOnlyHint).toBe(true);
       expect(tool?.annotations?.destructiveHint).toBe(false);
     }
+  });
+
+  it("links the visible order and sales tools to standard MCP App resources", async () => {
+    const resources = await callMcp("resources/list");
+    expect(resources.payload.result?.resources?.map((resource) => resource.uri)).toEqual([
+      "ui://stockroom/orders-table.html",
+      "ui://stockroom/sales-chart.html",
+      "ui://stockroom/order-form.html",
+    ]);
+    const listed = await callMcp("tools/list");
+    const expected = [
+      ["list_orders", "ui://stockroom/orders-table.html"],
+      ["get_sales_summary", "ui://stockroom/sales-chart.html"],
+      ["open_order_form", "ui://stockroom/order-form.html"],
+    ] as const;
+
+    for (const [name, uri] of expected) {
+      const tool = listed.payload.result?.tools?.find((entry) => entry.name === name);
+      expect(tool?._meta?.ui?.resourceUri).toBe(uri);
+      const read = await callMcp("resources/read", { uri });
+      const content = read.payload.result?.contents?.[0];
+      expect(content?.uri).toBe(uri);
+      expect(content?.mimeType).toBe("text/html;profile=mcp-app");
+      expect(content?.text).toContain("<!doctype html>");
+    }
+  });
+
+  it("keeps order option search available to the widget and scoped to the server tenant", async () => {
+    const listed = await callMcp("tools/list");
+    const tool = listed.payload.result?.tools?.find((entry) => entry.name === "search_order_options");
+    expect(tool?._meta?.ui?.visibility).toEqual(["app"]);
+    expect(tool?._meta?.ui?.resourceUri).toBeUndefined();
   });
 
   it("marks add_policy_document as an admin write that replaces passages", async () => {

@@ -1,6 +1,7 @@
 import { env } from "cloudflare:workers";
 import { createMcpHandler, type StatelessMcpHandler } from "agents/mcp/server";
 import { McpServer } from "@modelcontextprotocol/server";
+import { registerAppResource, registerAppTool, RESOURCE_MIME_TYPE } from "@modelcontextprotocol/ext-apps/server";
 import { z } from "zod";
 import { requireMcpAuth } from "@better-auth/mcp";
 import { auth, getOrganizationAdapter, issuer, resource } from "./auth";
@@ -15,13 +16,19 @@ import { listCompanyMembers } from "./tenant-security";
 import { resolveTenantContext, tenantKey, type TenantContext } from "./tenant";
 import { toolInputSchemas } from "./tool-input-schemas";
 import { withTenantDatabase } from "./tenant-db";
-import { answerBusinessQuestion, businessQuestions, compareSalesDesigns, createOrder, describeSalesSchema, getSalesSummary, listOrders } from "./sales";
+import { answerBusinessQuestion, businessQuestions, compareSalesDesigns, createOrder, describeSalesSchema, getSalesSummary, listOrders, searchOrderOptions } from "./sales";
 import { companySettingsSchema, defaultCompanySettings, getCompanySettings, saveCompanySettings, type CompanySettings } from "./company-settings";
 import { inviteCompanyMember, listMyCompanies, removeCompanyMember, requireCompanyAdmin, TenantToolError, type OrganizationManagementAdapter } from "./company-management";
 import { createEmbedder, EmbeddingError } from "./embeddings";
 import { findProducts, replacePolicyDocument, searchPolicyPassages, splitPolicyRules } from "./retrieval";
+import { widgetHtml } from "../.generated/widget-html";
 
 const rowSchema = z.record(z.string(), z.unknown());
+const widgetUris = {
+  ordersTable: "ui://stockroom/orders-table.html",
+  salesChart: "ui://stockroom/sales-chart.html",
+  orderForm: "ui://stockroom/order-form.html",
+} as const;
 
 function errorResult(message: string) {
   return { isError: true, content: [{ type: "text" as const, text: message }] };
@@ -145,6 +152,22 @@ function createServer(tenant: TenantContext): McpServer {
     { capabilities: {} },
   );
 
+  registerAppResource(server, "Orders table", widgetUris.ordersTable, {
+    description: "Interactive, paginated table of the signed-in company's orders.",
+  }, async () => ({
+    contents: [{ uri: widgetUris.ordersTable, mimeType: RESOURCE_MIME_TYPE, text: widgetHtml["orders-table"] }],
+  }));
+  registerAppResource(server, "Sales chart", widgetUris.salesChart, {
+    description: "Interactive chart of the signed-in company's sales summary.",
+  }, async () => ({
+    contents: [{ uri: widgetUris.salesChart, mimeType: RESOURCE_MIME_TYPE, text: widgetHtml["sales-chart"] }],
+  }));
+  registerAppResource(server, "Order form", widgetUris.orderForm, {
+    description: "Searchable form for preparing and explicitly submitting a company order.",
+  }, async () => ({
+    contents: [{ uri: widgetUris.orderForm, mimeType: RESOURCE_MIME_TYPE, text: widgetHtml["order-form"] }],
+  }));
+
   server.registerTool(
     "describe_schema",
     {
@@ -218,11 +241,11 @@ function createServer(tenant: TenantContext): McpServer {
     },
   );
 
-  server.registerTool(
+  registerAppTool(server,
     "list_orders",
     {
       title: "List company orders",
-      description: "List this company's orders with optional half-open date range, customer, and product filters. Results use stable cursor pagination; continue with nextCursor until hasMore is false.",
+      description: "List this company's orders with optional half-open date range, customer, and product filters. Results use stable cursor pagination and display as an interactive orders table; continue with nextCursor until hasMore is false.",
       inputSchema: toolInputSchemas.list_orders,
       outputSchema: z.object({
         orders: z.array(rowSchema),
@@ -231,6 +254,7 @@ function createServer(tenant: TenantContext): McpServer {
         pageRevenue: z.string(),
       }),
       annotations: { title: "List company orders", readOnlyHint: true, destructiveHint: false },
+      _meta: { ui: { resourceUri: widgetUris.ordersTable } },
     },
     async ({ fromDate, toDate, customerId, productId, pageSize, cursor }) => {
       try {
@@ -247,14 +271,15 @@ function createServer(tenant: TenantContext): McpServer {
     },
   );
 
-  server.registerTool(
+  registerAppTool(server,
     "get_sales_summary",
     {
       title: "Summarize company sales",
-      description: "Summarize this company's sales over a date range by month, product, or customer. The end date is exclusive; monthly totals reuse the monthly-revenue query, and each grouping is capped at 100 rows.",
+      description: "Summarize this company's sales over a date range by month, product, or customer, with an interactive chart. The end date is exclusive; monthly totals reuse the monthly-revenue query, and each grouping is capped at 100 rows.",
       inputSchema: toolInputSchemas.get_sales_summary,
       outputSchema: z.object({ rows: z.array(rowSchema) }),
       annotations: { title: "Summarize company sales", readOnlyHint: true, destructiveHint: false },
+      _meta: { ui: { resourceUri: widgetUris.salesChart } },
     },
     async ({ fromDate, toDate, groupBy }) => {
       try {
@@ -405,7 +430,7 @@ function createServer(tenant: TenantContext): McpServer {
     "create_order",
     {
       title: "Create a company order",
-      description: "Create an order for a customer in the signed-in company. Product prices are read from the current catalog and copied to the order lines. The order and all lines commit together or not at all.",
+      description: "Create an order for a customer in the signed-in company. Use open_order_form when the user wants to choose customers or products in an interactive form; this tool remains available when the user has already confirmed all order details. Product prices are read from the current catalog and copied to the order lines. The order and all lines commit together or not at all.",
       inputSchema: toolInputSchemas.create_order,
       outputSchema: z.object({ orderId: z.string(), orderDate: z.string(), lineCount: z.number().int(), total: z.string() }),
       annotations: { title: "Create a company order", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
@@ -416,6 +441,56 @@ function createServer(tenant: TenantContext): McpServer {
         const result = await withTenantDatabase(tenant, env, (client) => createOrder(client, tenant.orgId, input));
         return {
           content: [{ type: "text", text: `Created order ${result.orderId} with ${result.lineCount} line(s), total ${result.total}.` }],
+          structuredContent: result,
+        };
+      } catch (error) {
+        return databaseErrorResult(error);
+      }
+    },
+  );
+
+  registerAppTool(server,
+    "open_order_form",
+    {
+      title: "Open an order form",
+      description: "Open the interactive order form when the user wants to prepare an order by searching for a customer and products. This tool only opens the form; it does not create or change an order. The user must submit the form explicitly.",
+      inputSchema: toolInputSchemas.open_order_form,
+      outputSchema: z.object({ ready: z.literal(true) }),
+      annotations: { title: "Open order form", readOnlyHint: true, destructiveHint: false },
+      _meta: { ui: { resourceUri: widgetUris.orderForm } },
+    },
+    async () => ({
+      content: [{ type: "text", text: "Choose a customer and products in the order form, review the details, then submit when ready." }],
+      structuredContent: { ready: true as const },
+    }),
+  );
+
+  registerAppTool(server,
+    "search_order_options",
+    {
+      title: "Search order form choices",
+      description: "Search customers or products for the interactive order form. Available only to the app; results belong to the signed-in company.",
+      inputSchema: toolInputSchemas.search_order_options,
+      outputSchema: z.object({
+        kind: z.enum(["customer", "product"]),
+        matches: z.array(z.object({
+          id: z.string(),
+          name: z.string(),
+          sku: z.string().nullable(),
+          listPrice: z.string().nullable(),
+        })),
+        hasMore: z.boolean(),
+        nextCursor: z.string().nullable(),
+      }),
+      annotations: { title: "Search order form choices", readOnlyHint: true, destructiveHint: false },
+      _meta: { ui: { visibility: ["app"] } },
+    },
+    async ({ kind, query, pageSize, cursor }) => {
+      try {
+        const result = await withTenantDatabase(tenant, env, (client) =>
+          searchOrderOptions(client, tenant.orgId, { kind, query, pageSize, cursor }));
+        return {
+          content: [{ type: "text", text: `${result.matches.length} ${kind} match${result.matches.length === 1 ? "" : "es"} for "${query}".` }],
           structuredContent: result,
         };
       } catch (error) {

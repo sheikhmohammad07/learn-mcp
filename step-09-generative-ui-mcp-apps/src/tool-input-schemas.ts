@@ -2,6 +2,7 @@ import { z } from "zod";
 import {
   businessQuestions,
   createOrderInputSchema,
+  searchOrderOptionsInputSchema,
 } from "./sales";
 
 export const toolInputSchemas = {
@@ -32,6 +33,8 @@ export const toolInputSchemas = {
     message: "toDate must be later than fromDate.", path: ["toDate"],
   }),
   create_order: createOrderInputSchema,
+  open_order_form: z.object({}).strict(),
+  search_order_options: searchOrderOptionsInputSchema,
   list_company_members: z.object({ limit: z.number().int().min(1).max(100).default(50) }).strict(),
   list_my_companies: z.object({}).strict(),
   get_company_settings: z.object({}).strict(),

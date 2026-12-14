@@ -9,6 +9,8 @@ const validInputs: Record<keyof typeof toolInputSchemas, Record<string, unknown>
   list_orders: {},
   get_sales_summary: { fromDate: "2025-01-01", toDate: "2026-01-01", groupBy: "month" },
   create_order: { customerId: "1", items: [{ productId: "1", quantity: 1 }] },
+  open_order_form: {},
+  search_order_options: { kind: "customer", query: "Acme" },
   list_company_members: { limit: 50 },
   list_my_companies: {},
   get_company_settings: {},

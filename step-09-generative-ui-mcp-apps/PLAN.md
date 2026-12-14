@@ -1,27 +1,27 @@
-# Add portable React MCP Apps widgets
+# Step 09: Portable React MCP Apps widgets
 
 ## Summary
 
-Extend Step 08’s remote Worker with three focused widgets: an orders table, a sales chart, and an order form. Use only the standard `@modelcontextprotocol/ext-apps` server and React APIs. Keep each tool useful as text and structured data when a host does not render MCP Apps.
+Add an orders table, sales chart, and order form to the existing stateless Worker. Use React and the standard `@modelcontextprotocol/ext-apps` APIs so the same `ui://` resources work in Claude and ChatGPT. Keep meaningful text and structured results for clients that don’t render widgets.
 
 ## Implementation changes
 
-- Add `@modelcontextprotocol/ext-apps`, React, React DOM, and their types. Add Vite, the React plugin, and `vite-plugin-singlefile` for the widget build. Follow the official [React example](https://github.com/modelcontextprotocol/ext-apps/blob/main/examples/basic-server-react/README.md) and [quickstart](https://github.com/modelcontextprotocol/ext-apps/blob/main/docs/quickstart.md).
-- Build each widget as a self-contained HTML file with React, its code, and CSS bundled inline. Use the standard `@modelcontextprotocol/ext-apps/react` bindings to connect to the host; make no external script or stylesheet requests.
-- Add a Node build script that runs the Vite widget builds, reads their HTML outputs, and generates a TypeScript module exporting the HTML strings. Have `build:widgets` run this script; run it before both `dev` and `deploy`. Wrangler then bundles the generated module with the Worker, avoiding filesystem access at runtime.
-- Register each HTML string as a `ui://` resource with the MCP Apps resource MIME type, and point its corresponding tool to that URI using the standard `registerAppTool` metadata. Preserve the existing stateless MCP handler, auth, and tenant resolution.
-- Keep result data and visible text summaries in the tool responses. Scope all data through the verified tenant context. The order form should submit through the standard host-mediated `callServerTool` API, so the existing server-side authorization and validation still apply.
-- Use host-provided theme styles, accessible controls, and safe React text rendering. Keep the UI self-contained and use no Claude-only or ChatGPT-only APIs.
+- **Register the UI with MCP Apps.** Add `registerAppTool` and `registerAppResource` registrations for `list_orders`, `get_sales_summary`, and a new no-write `open_order_form` tool. Give each tool a matching `ui://` resource URI and serve the resource with the MCP Apps HTML MIME type. Preserve the existing auth, tenant resolution, handlers, and database access. These helpers provide the standard UI metadata and resource MIME behavior ([tool helper](https://apps.extensions.modelcontextprotocol.io/api/functions/server-helpers.registerAppTool.html), [resource helper](https://apps.extensions.modelcontextprotocol.io/api/functions/server-helpers.registerAppResource.html)).
 
-## Test plan
+- **Add an app lookup API for the form.** Introduce an app-only, tenant-scoped `search_order_options` tool. Its strict Zod input is `{ kind: "customer" | "product", query, pageSize?, cursor? }`; it returns matching IDs, names, and—where applicable—product SKU and current list price, plus `hasMore` and `nextCursor`. Bind every query to the verified tenant; accept no company or user ID from the widget. Keep `create_order` model-visible. The form calls it through standard `callServerTool`, lets the user review the order, and calls `create_order` only after explicit submission.
 
-- Build from a clean checkout and confirm the generated TypeScript module is available before Wrangler starts or deploys.
-- Check the registered tool metadata and matching `ui://` resources; verify each resource returns self-contained HTML with the MCP Apps MIME type.
-- Exercise table and chart results, empty and error states, theme changes, and order-form success and failure paths in claude.ai, Claude Desktop, and ChatGPT.
-- Confirm the form’s tool callback rechecks tenant membership and that text results remain useful when a host does not display the widget.
+- **Build three self-contained widgets.** Use the React `useApp` API for host communication, including search, pagination, and order submission ([React API](https://apps.extensions.modelcontextprotocol.io/api/modules/_modelcontextprotocol_ext-apps_react.html)). Render the order table from `list_orders` results and use its cursor for “Load more”; render a responsive SVG chart from `get_sales_summary`; provide searchable customer/product selection, quantities, and an optional date in the order form. Use host theme variables, accessible controls, and visible loading, empty, and error states. Make no host-specific calls, CDN imports, or external resource requests.
+
+- **Bundle widgets separately from the Worker.** Keep the Cloudflare Worker’s existing `vite.config.ts`. Add a widget-only Vite config with `@vitejs/plugin-react` and `vite-plugin-singlefile`, with separate HTML entries for the three widgets. A `build:widgets` script will build each entry into one HTML file and generate a TypeScript module containing those HTML strings. Store generated files in an ignored step 09 directory and import the generated module into the Worker at build time—no filesystem reads at runtime. Run the widget build before `dev`, `test`, `typecheck`, and `deploy`. Add the ext-apps, React, React types, and Vite plugin dependencies, pinned in the step lockfile. The official React example uses this Vite single-file approach ([example](https://github.com/modelcontextprotocol/ext-apps/blob/main/examples/basic-server-react/README.md)).
+
+## Tests and acceptance
+
+- Typecheck the Worker and widgets separately; build all three single-file outputs from a clean checkout.
+- Test that each tool points to a registered resource with the MCP Apps MIME type, and that the generated HTML has no external script or stylesheet dependencies.
+- Test table data and pagination, chart data and empty results, form option searches, submission success and errors, and the existing tenant-isolation boundary. Confirm all tools still return useful text and structured content.
+- Manually check rendering, theme changes, and tool callbacks in claude.ai, Claude Desktop, and ChatGPT connected as a custom MCP server. Deploy for that check only when deployment is requested.
 
 ## Assumptions
 
-- Step 09 starts from Step 08, as its README specifies; the UI additions stay within Step 09’s folder.
-- Build outputs are generated locally and are not committed as learner solution code.
-- The skill’s Claude-specific notes are excluded; the implementation uses the standard `ext-apps` APIs and MCP Apps protocol.
+- Keep the three widgets already described in the Step 09 README.
+- Opening the order form must not write data; the user submits it explicitly. Direct model calls to `create_order` remain available.

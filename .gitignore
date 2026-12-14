@@ -3,6 +3,7 @@ node_modules/
 dist/
 coverage/
 *.log
+/step-09-generative-ui-mcp-apps/.generated/
 
 # Cloudflare CLI (cf) build output and generated types, and local runtime state
 .cloudflare/

@@ -16,6 +16,21 @@ type CursorPayload = {
   filters: string;
 };
 
+type OrderOptionCursorPayload = {
+  sortName: string;
+  id: string;
+  filters: string;
+};
+
+export const searchOrderOptionsInputSchema = z.object({
+  kind: z.enum(["customer", "product"]),
+  query: z.string().trim().min(2).max(100),
+  pageSize: z.number().int().min(1).max(50).default(20),
+  cursor: z.string().min(1).max(512).optional(),
+}).strict();
+
+export type SearchOrderOptionsInput = z.infer<typeof searchOrderOptionsInputSchema>;
+
 function normalizedFilters(filters: OrderFilters): string {
   return JSON.stringify({
     fromDate: filters.fromDate ?? null,
@@ -42,6 +57,90 @@ function decodeCursor(cursor: string, filters: OrderFilters): CursorPayload {
   } catch {
     throw new RangeError("The cursor is invalid or does not match these filters. Start again without a cursor.");
   }
+}
+
+function optionFilters(kind: SearchOrderOptionsInput["kind"], query: string): string {
+  return JSON.stringify({ kind, query: query.toLowerCase() });
+}
+
+function encodeOptionCursor(payload: OrderOptionCursorPayload): string {
+  return btoa(JSON.stringify(payload)).replace(/=/g, "").replace(/\+/g, "-").replace(/\//g, "_");
+}
+
+function decodeOptionCursor(cursor: string, filters: string): OrderOptionCursorPayload {
+  try {
+    const base64 = cursor.replace(/-/g, "+").replace(/_/g, "/");
+    const payload = JSON.parse(atob(base64.padEnd(Math.ceil(base64.length / 4) * 4, "="))) as Partial<OrderOptionCursorPayload>;
+    if (
+      typeof payload.sortName !== "string" || payload.sortName.length > 512 ||
+      typeof payload.id !== "string" || !/^\d{1,19}$/.test(payload.id) ||
+      payload.filters !== filters
+    ) throw new Error("invalid cursor");
+    return payload as OrderOptionCursorPayload;
+  } catch {
+    throw new RangeError("The search cursor is invalid or does not match this search. Start again without a cursor.");
+  }
+}
+
+export async function searchOrderOptions(
+  client: Client,
+  orgId: string,
+  input: SearchOrderOptionsInput,
+) {
+  const filters = optionFilters(input.kind, input.query);
+  const values: unknown[] = [orgId, input.query];
+  const clauses = ["org_id = $1"];
+  const add = (value: unknown) => {
+    values.push(value);
+    return `$${values.length}`;
+  };
+
+  if (input.kind === "customer") {
+    clauses.push("(strpos(lower(customer_name), lower($2)) > 0 OR customer_id::text = $2)");
+  } else {
+    clauses.push("(strpos(lower(product_name), lower($2)) > 0 OR strpos(lower(product_sku), lower($2)) > 0 OR product_id::text = $2)");
+  }
+
+  const cursor = input.cursor ? decodeOptionCursor(input.cursor, filters) : undefined;
+  const sortName = input.kind === "customer" ? "lower(customer_name)" : "lower(product_name)";
+  const idColumn = input.kind === "customer" ? "customer_id" : "product_id";
+  if (cursor) {
+    const cursorName = add(cursor.sortName);
+    const cursorId = add(cursor.id);
+    clauses.push(`(${sortName}, ${idColumn}) > (${cursorName}, ${cursorId}::bigint)`);
+  }
+  const limit = add(input.pageSize + 1);
+  const projection = input.kind === "customer"
+    ? "customer_id::text AS id, customer_name AS name, NULL::text AS sku, NULL::text AS list_price, lower(customer_name) AS sort_name"
+    : "product_id::text AS id, product_name AS name, product_sku AS sku, list_price::text AS list_price, lower(product_name) AS sort_name";
+  const table = input.kind === "customer" ? "customers" : "products";
+  const result = await client.query<{
+    id: string;
+    name: string;
+    sku: string | null;
+    list_price: string | null;
+    sort_name: string;
+  }>(
+    `SELECT ${projection}
+       FROM ${table}
+      WHERE ${clauses.join(" AND ")}
+      ORDER BY ${sortName}, ${idColumn}
+      LIMIT ${limit}`,
+    values,
+  );
+  const hasMore = result.rows.length > input.pageSize;
+  const matches = result.rows.slice(0, input.pageSize).map(({ id, name, sku, list_price }) => ({
+    id,
+    name,
+    sku,
+    listPrice: list_price,
+  }));
+  const last = result.rows[input.pageSize - 1];
+  const nextCursor = hasMore && last
+    ? encodeOptionCursor({ sortName: last.sort_name, id: last.id, filters })
+    : null;
+
+  return { kind: input.kind, matches, hasMore, nextCursor };
 }
 
 export async function listOrders(client: Client, orgId: string, filters: OrderFilters) {
