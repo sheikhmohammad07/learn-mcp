@@ -153,17 +153,17 @@ function createServer(tenant: TenantContext): McpServer {
   );
 
   registerAppResource(server, "Orders table", widgetUris.ordersTable, {
-    description: "Interactive, paginated table of the signed-in company's orders.",
+    description: "Interactive, paginated table for inspecting existing orders and their dates, customers, item counts, and totals. Used by list_orders; this screen is for order history, not sales trends or creating orders.",
   }, async () => ({
     contents: [{ uri: widgetUris.ordersTable, mimeType: RESOURCE_MIME_TYPE, text: widgetHtml["orders-table"] }],
   }));
   registerAppResource(server, "Sales chart", widgetUris.salesChart, {
-    description: "Interactive chart of the signed-in company's sales summary.",
+    description: "Interactive chart for grouped sales performance by month, product, or customer over a date range. Used by get_sales_summary; choose this for revenue totals and trends, not individual order history.",
   }, async () => ({
     contents: [{ uri: widgetUris.salesChart, mimeType: RESOURCE_MIME_TYPE, text: widgetHtml["sales-chart"] }],
   }));
   registerAppResource(server, "Order form", widgetUris.orderForm, {
-    description: "Searchable form for preparing and explicitly submitting a company order.",
+    description: "Searchable customer and product picker for preparing a new order. Opening this screen does not write data; the user reviews the order and explicitly submits it.",
   }, async () => ({
     contents: [{ uri: widgetUris.orderForm, mimeType: RESOURCE_MIME_TYPE, text: widgetHtml["order-form"] }],
   }));
@@ -245,7 +245,7 @@ function createServer(tenant: TenantContext): McpServer {
     "list_orders",
     {
       title: "List company orders",
-      description: "List this company's orders with optional half-open date range, customer, and product filters. Results use stable cursor pagination and display as an interactive orders table; continue with nextCursor until hasMore is false.",
+      description: "Use this tool when the user wants to inspect or browse existing individual orders, such as recent orders or orders filtered by date, customer, or product. It displays a paginated orders table. For grouped revenue, sales totals, or trends by month, product, or customer, use get_sales_summary instead. Continue with nextCursor until hasMore is false.",
       inputSchema: toolInputSchemas.list_orders,
       outputSchema: z.object({
         orders: z.array(rowSchema),
@@ -278,7 +278,7 @@ function createServer(tenant: TenantContext): McpServer {
     "get_sales_summary",
     {
       title: "Summarize company sales",
-      description: "Summarize this company's sales over a date range by month, product, or customer, with an interactive chart. The end date is exclusive; monthly totals reuse the monthly-revenue query, and each grouping is capped at 100 rows.",
+      description: "Use this tool when the user asks for sales performance, revenue totals, comparisons, or trends over a date range. Choose groupBy month for a time trend, product for product performance, or customer for customer performance; results display as a sales chart. For individual order history, use list_orders instead. The end date is exclusive and each grouping is capped at 100 rows.",
       inputSchema: toolInputSchemas.get_sales_summary,
       outputSchema: z.object({ rows: z.array(rowSchema) }),
       annotations: { title: "Summarize company sales", readOnlyHint: true, destructiveHint: false },
@@ -433,7 +433,7 @@ function createServer(tenant: TenantContext): McpServer {
     "create_order",
     {
       title: "Create a company order",
-      description: "Create an order for a customer in the signed-in company. Use open_order_form when the user wants to choose customers or products in an interactive form; this tool remains available when the user has already confirmed all order details. Product prices are read from the current catalog and copied to the order lines. The order and all lines commit together or not at all.",
+      description: "Write a new order for the signed-in company. Use this directly only when the user has explicitly provided or confirmed the customer, product IDs, quantities, and request to create the order. When the user wants to search or choose records, use open_order_form so they can review and submit the order themselves. Product prices are read from the current catalog; the order and all lines commit together or not at all.",
       inputSchema: toolInputSchemas.create_order,
       outputSchema: z.object({ orderId: z.string(), orderDate: z.string(), lineCount: z.number().int(), total: z.string() }),
       annotations: { title: "Create a company order", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
@@ -456,7 +456,7 @@ function createServer(tenant: TenantContext): McpServer {
     "open_order_form",
     {
       title: "Open an order form",
-      description: "Open the interactive order form when the user wants to prepare an order by searching for a customer and products. This tool only opens the form; it does not create or change an order. The user must submit the form explicitly.",
+      description: "Use this tool when the user wants to prepare a new order, choose a customer or products from searchable lists, or review order details in a form. It opens the order-entry widget and makes no changes; the user must submit the form explicitly. For an already specified and confirmed order, create_order can be called directly.",
       inputSchema: toolInputSchemas.open_order_form,
       outputSchema: z.object({ ready: z.literal(true) }),
       annotations: { title: "Open order form", readOnlyHint: true, destructiveHint: false },
