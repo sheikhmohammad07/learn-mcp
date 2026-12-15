@@ -24,3 +24,5 @@ step-09-generative-ui-mcp-apps/.deploy-secrets
 
 # Hyperdrive request with a database password (docs/cloudflare-cli-with-your-agent.md)
 hyperdrive.json
+
+/step-10-skills-over-mcp/.generated/
