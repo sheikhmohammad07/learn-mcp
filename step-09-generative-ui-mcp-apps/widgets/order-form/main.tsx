@@ -101,6 +101,7 @@ function OrderForm() {
     setSuccess(null);
     clearHostError();
     try {
+      // The host brokers this MCP call from the sandboxed widget to the server.
       const result = await app.callServerTool({
         name: "create_order",
         arguments: {
