@@ -210,15 +210,24 @@ describe("Step 10 cross-tenant matrix", () => {
       currency: "USD",
     });
     const companyBList = await callMcp("skills/list", {}, companyB, loader);
-    const companyBUri = companyBList.payload.result?.skills?.find((skill) => skill.frontmatter.name === "company-playbook")?.uri;
+    const companyAList = await callMcp("skills/list", {}, companyA, loader);
+    const companyBPlaybook = companyBList.payload.result?.skills?.find((skill) => skill.frontmatter.name === "company-playbook");
+    const companyAPlaybookSkill = companyAList.payload.result?.skills?.find((skill) => skill.frontmatter.name === "company-playbook");
+    const companyBUri = companyBPlaybook?.uri;
     expect(companyBUri).toBeDefined();
     expect(companyBList.payload.result?.skills?.some((skill) => skill.uri.includes(companyA.orgId))).toBe(false);
+    expect(companyAPlaybookSkill?.uri).toContain(`/${companyA.orgId}/`);
+    expect(companyAPlaybookSkill?.uri).not.toContain(companyB.orgId);
 
-    for (const method of ["skills/get", "resources/read"]) {
-      const result = await callMcp(method, { uri: companyBUri }, companyA, loader);
-      expect(result.payload.error?.code).toBe(-32602);
-      expect(result.text).not.toContain("Company B secret terms");
-    }
+    const get = await callMcp("skills/get", { uri: companyBUri }, companyA, loader);
+    expect(get.payload.error?.code).toBe(-32602);
+    expect(get.text).not.toContain("Company B secret terms");
+
+    const companyBFileUri = companyBPlaybook?.resources[0]?.uri;
+    expect(companyBFileUri).toBeDefined();
+    const read = await callMcp("resources/read", { uri: companyBFileUri }, companyA, loader);
+    expect(read.payload.error?.code).toBe(-32602);
+    expect(read.text).not.toContain("Company B secret terms");
 
     const before = await callMcp("skills/list", {}, companyA, loader);
     const beforeDigest = before.payload.result?.skills?.find((skill) => skill.frontmatter.name === "company-playbook")?.resources[0]?.digest;
