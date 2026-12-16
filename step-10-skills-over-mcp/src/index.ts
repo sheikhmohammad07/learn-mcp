@@ -305,7 +305,7 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
     "list_orders",
     {
       title: "List company orders",
-      description: "Use this tool when the user wants to inspect or browse existing individual orders, such as recent orders or orders filtered by date, customer, or product. It displays a paginated orders table. For grouped revenue, sales totals, or trends by month, product, or customer, use get_sales_summary instead. Continue with nextCursor until hasMore is false.",
+      description: "Return one page of existing orders for the signed-in company, optionally filtered by date, customer, or product; dates use an inclusive fromDate and exclusive toDate. The paginated orders table shows each order and pageRevenue, the total for this page only, in the company's configured currency. pageSize defaults to 25 and cannot exceed 100; when hasMore is true, pass nextCursor with the same filters to continue.",
       inputSchema: toolInputSchemas.list_orders,
       outputSchema: z.object({
         orders: z.array(rowSchema),
@@ -338,7 +338,7 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
     "get_sales_summary",
     {
       title: "Summarize company sales",
-      description: "Use this tool when the user asks for sales performance, revenue totals, comparisons, or trends over a date range. Choose groupBy month for a time trend, product for product performance, or customer for customer performance; results display as a sales chart. For individual order history, use list_orders instead. The end date is exclusive and each grouping is capped at 100 rows.",
+      description: "Return the signed-in company's sales totals grouped by month, product, or customer over [fromDate, toDate). The end date is exclusive; each grouping returns at most 100 rows. Revenue is reported in the company's configured currency; no currency conversion is applied. Results display as a sales chart.",
       inputSchema: toolInputSchemas.get_sales_summary,
       outputSchema: z.object({ rows: z.array(rowSchema) }),
       annotations: { title: "Summarize company sales", readOnlyHint: true, destructiveHint: false },
