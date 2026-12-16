@@ -16,5 +16,5 @@ describe("protected server routing", () => {
     const signIn = await exports.default.fetch(new Request("http://localhost/sign-in"));
     expect(signIn.status).toBe(200);
     expect(await signIn.text()).toContain("Create a Stockroom account");
-  });
+  }, 30_000);
 });

@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
+import { createHash } from "node:crypto";
 import { makeMcpHandler } from "../../src/index";
+import type { CompanyPlaybookLoader } from "../../src/skills";
+import type { CompanyPlaybook } from "../../src/company-playbook";
 import { getCompanySettings } from "../../src/company-settings";
 import { businessQuestions, createOrder, listOrders } from "../../src/sales";
 import { resolveTenantContext, tenantKey, type TenantContext } from "../../src/tenant";
@@ -30,6 +33,12 @@ const sharedRows: TestRow[] = [
   { org_id: companyB.orgId, order_id: "200", order_date: "2026-01-03", customer_id: "20", customer_name: "B secret customer", item_count: 1, total: "999.00" },
 ];
 const dedicatedRows: TestRow[] = [sharedRows[1]!];
+
+type SkillEntry = {
+  uri: string;
+  frontmatter: { name: string; description: string };
+  resources: Array<{ uri: string; digest: string; size: number }>;
+};
 
 function rlsClient(rows: TestRow[]) {
   let currentTenant: string | null = null;
@@ -78,8 +87,13 @@ function membershipDb(memberships: Map<string, string>) {
   } as unknown as D1Database;
 }
 
-async function callMcp(method: string, params: Record<string, unknown> = {}, tenant: TenantContext = companyA) {
-  const handler = makeMcpHandler(tenant);
+async function callMcp(
+  method: string,
+  params: Record<string, unknown> = {},
+  tenant: TenantContext = companyA,
+  playbookLoader?: CompanyPlaybookLoader,
+) {
+  const handler = makeMcpHandler(tenant, playbookLoader);
   const response = await handler.fetch(new Request("http://localhost/mcp", {
     method: "POST",
     headers: {
@@ -122,17 +136,119 @@ async function callMcp(method: string, params: Record<string, unknown> = {}, ten
       contents?: Array<{ uri?: string; mimeType?: string; text?: string }>;
       content?: Array<{ type?: string; text?: string }>;
       isError?: boolean;
+      resultType?: string;
+      ttlMs?: number;
+      cacheScope?: string;
+      skills?: SkillEntry[];
+      skill?: SkillEntry;
       tools?: Array<{
         name: string;
         annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean; idempotentHint?: boolean };
         _meta?: { ui?: { resourceUri?: string; visibility?: string[] } };
       }>;
     };
-    error?: { message?: string };
+    error?: { code?: number; message?: string };
   } };
 }
 
-describe("Step 09 cross-tenant matrix", () => {
+describe("Step 10 cross-tenant matrix", () => {
+  it("declares the Skills extension and resource support to clients", async () => {
+    const discovery = await callMcp("server/discover");
+    expect(discovery.text).toContain("io.modelcontextprotocol/skills");
+    expect(discovery.text).toContain("resources");
+  });
+
+  it("lists shared and tenant skills with private, content-bound entries", async () => {
+    const companyAPlaybook: CompanyPlaybook = {
+      monthlySalesTarget: 12000,
+      productTerms: "Company A confidential terms",
+      signOffSteps: ["Sales lead reviews the result"],
+    };
+    const loader: CompanyPlaybookLoader = async (tenant) => ({
+      playbook: tenant.orgId === companyA.orgId
+        ? companyAPlaybook
+        : { monthlySalesTarget: 90000, productTerms: "Company B secret terms", signOffSteps: ["Company B approval"] },
+      currency: tenant.orgId === companyA.orgId ? "USD" : "EUR",
+    });
+
+    const listed = await callMcp("skills/list", {}, companyA, loader);
+    const skills = listed.payload.result?.skills ?? [];
+    expect(listed.payload.result).toMatchObject({ resultType: "complete", ttlMs: 0, cacheScope: "private" });
+    expect(skills.map((skill) => skill.frontmatter.name).sort()).toEqual(["company-playbook", "monthly-sales-review"]);
+
+    const sharedSkill = skills.find((skill) => skill.frontmatter.name === "monthly-sales-review");
+    const playbookSkill = skills.find((skill) => skill.frontmatter.name === "company-playbook");
+    expect(sharedSkill?.uri).toBe("skill://monthly-sales-review/SKILL.md");
+    expect(playbookSkill?.uri).toContain(`/${companyA.orgId}/company-playbook/SKILL.md`);
+    expect(JSON.stringify(skills)).not.toContain("Company A confidential terms");
+
+    const get = await callMcp("skills/get", { uri: playbookSkill!.uri }, companyA, loader);
+    expect(get.payload.result).toMatchObject({ resultType: "complete", ttlMs: 0, cacheScope: "private" });
+    expect(get.payload.result?.skill?.resources).toEqual(playbookSkill?.resources);
+    const manifestFile = playbookSkill!.resources[0]!;
+    const read = await callMcp("resources/read", { uri: manifestFile.uri }, companyA, loader);
+    expect(read.payload.result).toMatchObject({ resultType: "complete", ttlMs: 0, cacheScope: "private" });
+    const content = read.payload.result?.contents?.[0]?.text ?? "";
+    const digest = `sha256:${createHash("sha256").update(content, "utf8").digest("hex")}`;
+    expect(read.payload.result?.contents?.[0]?.mimeType).toBe("text/markdown");
+    expect(manifestFile.digest).toBe(digest);
+    expect(manifestFile.size).toBe(Buffer.byteLength(content, "utf8"));
+    expect(content).toContain("Company A confidential terms");
+    expect(content).not.toContain("Company B secret terms");
+  });
+
+  it("refuses guessed company skill URIs and changes the digest when company data changes", async () => {
+    let companyAPlaybook: CompanyPlaybook = {
+      monthlySalesTarget: 12000,
+      productTerms: "Initial A terms",
+      signOffSteps: [],
+    };
+    const loader: CompanyPlaybookLoader = async (tenant) => ({
+      playbook: tenant.orgId === companyA.orgId
+        ? companyAPlaybook
+        : { monthlySalesTarget: 90000, productTerms: "Company B secret terms", signOffSteps: [] },
+      currency: "USD",
+    });
+    const companyBList = await callMcp("skills/list", {}, companyB, loader);
+    const companyBUri = companyBList.payload.result?.skills?.find((skill) => skill.frontmatter.name === "company-playbook")?.uri;
+    expect(companyBUri).toBeDefined();
+    expect(companyBList.payload.result?.skills?.some((skill) => skill.uri.includes(companyA.orgId))).toBe(false);
+
+    for (const method of ["skills/get", "resources/read"]) {
+      const result = await callMcp(method, { uri: companyBUri }, companyA, loader);
+      expect(result.payload.error?.code).toBe(-32602);
+      expect(result.text).not.toContain("Company B secret terms");
+    }
+
+    const before = await callMcp("skills/list", {}, companyA, loader);
+    const beforeDigest = before.payload.result?.skills?.find((skill) => skill.frontmatter.name === "company-playbook")?.resources[0]?.digest;
+    companyAPlaybook = { ...companyAPlaybook, productTerms: "Updated A terms" };
+    const after = await callMcp("skills/list", {}, companyA, loader);
+    const afterDigest = after.payload.result?.skills?.find((skill) => skill.frontmatter.name === "company-playbook")?.resources[0]?.digest;
+    expect(afterDigest).not.toBe(beforeDigest);
+  });
+
+  it("keeps company playbook updates admin-only and rejects tenant IDs in its input", async () => {
+    const schema = toolInputSchemas.update_company_playbook;
+    expect(schema.safeParse({
+      monthlySalesTarget: 1000,
+      productTerms: "Net 30",
+      signOffSteps: ["Finance review"],
+      org_id: companyB.orgId,
+    }).success).toBe(false);
+
+    const member: TenantContext = { ...companyA, role: "member" };
+    const result = await callMcp("tools/call", {
+      name: "update_company_playbook",
+      arguments: { monthlySalesTarget: 1000, productTerms: "Net 30", signOffSteps: ["Finance review"] },
+    }, member, async () => ({
+      playbook: { monthlySalesTarget: 0, productTerms: "", signOffSteps: [] },
+      currency: "USD",
+    }));
+    expect(result.payload.result?.isError).toBe(true);
+    expect(result.payload.result?.content?.[0]?.text).toMatch(/Forbidden \(403\)/);
+  });
+
   it("routes the shared and enterprise companies to separate bindings", () => {
     const shared = { connectionString: "mock://shared" };
     const dedicated = { connectionString: "mock://dedicated-b" };
@@ -171,6 +287,7 @@ describe("Step 09 cross-tenant matrix", () => {
       list_my_companies: {},
       get_company_settings: {},
       update_company_settings: { currency: "USD", fiscalYearStartMonth: 1, salesThreshold: 100 },
+      update_company_playbook: { monthlySalesTarget: 1000, productTerms: "Net 30", signOffSteps: ["Finance review"] },
       invite_member: { email: "new@example.test" },
       remove_member: { email: "member@example.test" },
       search_sales_policy: { query: "discount for a new customer" },

@@ -4,6 +4,7 @@ import {
   createOrderInputSchema,
   searchOrderOptionsInputSchema,
 } from "./sales";
+import { companyPlaybookSchema } from "./company-playbook";
 
 export const toolInputSchemas = {
   describe_schema: z.object({}).strict(),
@@ -43,6 +44,7 @@ export const toolInputSchemas = {
     fiscalYearStartMonth: z.number().int().min(1).max(12).describe("Month number when the company's fiscal year begins"),
     salesThreshold: z.number().finite().min(0).max(1_000_000_000).describe("Minimum sales amount for company alerts, in the selected currency"),
   }).strict(),
+  update_company_playbook: companyPlaybookSchema,
   invite_member: z.object({ email: z.email().max(320) }).strict(),
   remove_member: z.object({ email: z.email().max(320) }).strict(),
   search_sales_policy: z.object({

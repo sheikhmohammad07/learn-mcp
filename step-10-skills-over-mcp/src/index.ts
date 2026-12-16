@@ -21,6 +21,8 @@ import { companySettingsSchema, defaultCompanySettings, getCompanySettings, save
 import { inviteCompanyMember, listMyCompanies, removeCompanyMember, requireCompanyAdmin, TenantToolError, type OrganizationManagementAdapter } from "./company-management";
 import { createEmbedder, EmbeddingError } from "./embeddings";
 import { findProducts, replacePolicyDocument, searchPolicyPassages, splitPolicyRules } from "./retrieval";
+import { companyPlaybookSchema, defaultCompanyPlaybook, type CompanyPlaybook, type CompanyPlaybookContext } from "./company-playbook";
+import { createSkillsExtension, type CompanyPlaybookLoader } from "./skills";
 import { widgetHtml } from "../.generated/widget-html";
 
 const rowSchema = z.record(z.string(), z.unknown());
@@ -76,7 +78,7 @@ function tenantOperationErrorResult(error: unknown) {
   if (error instanceof TenantToolError) return errorResult(error.message);
   if (error instanceof z.ZodError) {
     const issues = error.issues.map((issue) => `${issue.path.join(".") || "input"}: ${issue.message}`).join(" ");
-    return errorResult(`Invalid company settings. ${issues}`);
+    return errorResult(`Invalid company settings or playbook. ${issues}`);
   }
   console.error("Company administration request failed.");
   return errorResult("The company operation could not be completed. Check the server configuration and try again.");
@@ -87,6 +89,63 @@ function retrievalErrorResult(error: unknown) {
   if (error instanceof TenantToolError) return errorResult(error.message);
   console.error("Search by meaning failed.");
   return errorResult("The search could not be completed. Check the AI binding and database connection, then try again.");
+}
+
+async function loadCompanyPlaybook(tenant: TenantContext): Promise<CompanyPlaybookContext> {
+  return withTenantDatabase(tenant, env, async (client) => {
+    const result = await client.query<{
+      monthly_sales_target: string | null;
+      product_terms: string | null;
+      sign_off_steps: string[] | null;
+      currency: string | null;
+    }>(
+      `SELECT playbook.monthly_sales_target::text, playbook.product_terms,
+              playbook.sign_off_steps, settings.currency
+         FROM (SELECT $1::text AS org_id) AS current_company
+         LEFT JOIN public.company_playbooks AS playbook
+           ON playbook.org_id = current_company.org_id
+         LEFT JOIN public.company_settings AS settings
+           ON settings.org_id = current_company.org_id`,
+      [tenant.orgId],
+    );
+    const row = result.rows[0];
+    const playbook = row?.monthly_sales_target === null || !row
+      ? defaultCompanyPlaybook
+      : companyPlaybookSchema.parse({
+        monthlySalesTarget: Number(row.monthly_sales_target),
+        productTerms: row.product_terms ?? "",
+        signOffSteps: row.sign_off_steps ?? [],
+      });
+    return { playbook, currency: row?.currency?.trim() || "USD" };
+  });
+}
+
+async function persistCompanyPlaybook(tenant: TenantContext, playbook: CompanyPlaybook): Promise<CompanyPlaybook> {
+  return withTenantDatabase(tenant, env, async (client) => {
+    const result = await client.query<{
+      monthly_sales_target: string;
+      product_terms: string;
+      sign_off_steps: string[];
+    }>(
+      `INSERT INTO public.company_playbooks
+         (org_id, monthly_sales_target, product_terms, sign_off_steps, updated_at)
+       VALUES ($1, $2, $3, $4, now())
+       ON CONFLICT (org_id) DO UPDATE SET
+         monthly_sales_target = EXCLUDED.monthly_sales_target,
+         product_terms = EXCLUDED.product_terms,
+         sign_off_steps = EXCLUDED.sign_off_steps,
+         updated_at = now()
+       RETURNING monthly_sales_target::text, product_terms, sign_off_steps`,
+      [tenant.orgId, playbook.monthlySalesTarget, playbook.productTerms, playbook.signOffSteps],
+    );
+    const row = result.rows[0];
+    if (!row) throw new Error("The company playbook was not saved.");
+    return companyPlaybookSchema.parse({
+      monthlySalesTarget: Number(row.monthly_sales_target),
+      productTerms: row.product_terms,
+      signOffSteps: row.sign_off_steps,
+    });
+  });
 }
 
 async function loadCompanySettings(tenant: TenantContext): Promise<CompanySettings> {
@@ -146,11 +205,12 @@ async function questionVector(question: string): Promise<{ model: string; vector
   return { model: embedder.model, vector };
 }
 
-function createServer(tenant: TenantContext): McpServer {
+function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoader = loadCompanyPlaybook): McpServer {
   const server = new McpServer(
     { name: "stockroom-step-10", version: "1.0.0" },
     { capabilities: {} },
   );
+  createSkillsExtension(tenant, playbookLoader).attach(server);
 
   registerAppResource(server, "Orders table", widgetUris.ordersTable, {
     description: "Interactive, paginated table for inspecting existing orders and their dates, customers, item counts, and totals. Used by list_orders; this screen is for order history, not sales trends or creating orders.",
@@ -601,6 +661,29 @@ function createServer(tenant: TenantContext): McpServer {
   );
 
   server.registerTool(
+    "update_company_playbook",
+    {
+      title: "Update the company playbook",
+      description: "Set the signed-in company's monthly sales target, product terms, and sign-off steps. Available only to company admins. These values are served as reference data in the company's private skill; they do not grant permissions or override server rules.",
+      inputSchema: toolInputSchemas.update_company_playbook,
+      outputSchema: z.object({ updated: z.literal(true) }),
+      annotations: { title: "Update company playbook", readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async (playbook) => {
+      try {
+        requireCompanyAdmin(tenant);
+        await persistCompanyPlaybook(tenant, playbook);
+        return {
+          content: [{ type: "text", text: "Updated the company playbook. Its skill digest will reflect the new values when the client refreshes the skill entry." }],
+          structuredContent: { updated: true as const },
+        };
+      } catch (error) {
+        return tenantOperationErrorResult(error);
+      }
+    },
+  );
+
+  server.registerTool(
     "invite_member",
     {
       title: "Invite a company member",
@@ -666,9 +749,9 @@ function createServer(tenant: TenantContext): McpServer {
   return server;
 }
 
-export function makeMcpHandler(tenant: TenantContext): StatelessMcpHandler {
+export function makeMcpHandler(tenant: TenantContext, playbookLoader: CompanyPlaybookLoader = loadCompanyPlaybook): StatelessMcpHandler {
   let requestHandler: StatelessMcpHandler;
-  requestHandler = createMcpHandler(() => createServer(tenant), {
+  requestHandler = createMcpHandler(() => createServer(tenant, playbookLoader), {
     route: "/mcp",
     legacy: "reject",
     corsOptions: { exposeHeaders: "mcp-session-id, WWW-Authenticate" },

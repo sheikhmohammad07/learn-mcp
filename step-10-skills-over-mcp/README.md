@@ -4,7 +4,7 @@ Ship *know-how* along with tools. Skills over MCP lets a server provide packaged
 
 > 🏬 **Stockroom's ask:** Every Stockroom customer sells a little differently. Stockroom wants one shared sales-review playbook for everyone, plus each customer's own targets, terms and sign-off rules, served only to that customer.
 
-> **Note:** Skills over MCP (`io.modelcontextprotocol/skills`) is a Beta extension. Anthropic announced public beta support in Claude and Claude Code on November 24, 2026: on by default for Pro, Max and Ultra plans, enabled by an admin on Team plans, with Enterprise to follow. ChatGPT has partial support. Check the [client support matrix](https://modelcontextprotocol.io/extensions/client-matrix) for the latest status.
+> **Note:** Skills over MCP (`io.modelcontextprotocol/skills`) is an official extension, and client support is still rolling out. The current [client support matrix](https://modelcontextprotocol.io/extensions/client-matrix) lists ChatGPT as partial and has no Skills entry for Claude web or Desktop. Check it again when you test; the server's tools still work when a client does not load skills.
 
 ## Learn first
 
@@ -19,7 +19,7 @@ This bootcamp is the hands-on companion to [The AI Agent Factory](https://agentf
 
 - [MCP: Skills over MCP](https://modelcontextprotocol.io/extensions/skills/overview). How a server provides skills to a client.
 - [Skills extension specification: security considerations](https://github.com/modelcontextprotocol/ext-skills/blob/main/specification/beta/skills.mdx#security-considerations). The approval, origin and cache rules a client applies before it loads a server's skill.
-- [Extensions client support matrix](https://modelcontextprotocol.io/extensions/client-matrix). Current Claude and ChatGPT support.
+- [Extensions client support matrix](https://modelcontextprotocol.io/extensions/client-matrix). Current host support by client.
 
 ## Why this step matters
 
