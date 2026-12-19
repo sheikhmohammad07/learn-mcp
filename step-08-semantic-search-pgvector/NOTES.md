@@ -70,17 +70,47 @@ function cosine_distance` even though the tables were readable. `013_grant_vecto
 grants `EXECUTE` on the `vector` extension's own functions only, so `SECURITY DEFINER` helpers
 stay owner-only.
 
+## Client testing
+
+**ChatGPT (custom MCP server, company B) — 19 December 2026.** All four handover prompts
+passed against the deployed `/mcp` URL:
+
+1. Returns window → **45 days**, cited Returns line 3 (enterprise rule; company A's shared rule
+   is 30 days on the same line), no abstain. Damaged goods (line 5) and refunds (line 7) also
+   cited correctly.
+2. Paid holiday → `abstained: true`; the model said the policies don't cover it and did not
+   invent an answer.
+3. Fragile glassware → `find_products` returned Bubble Wrap (P-103) first, no policy tool used.
+4. 12 percent first-order discount → **Yes**, the enterprise cap is 15 percent (Discounts line 4),
+   so no approval is needed. Company A never saw the 15/20 percent figures — the isolation proof.
+
+**Claude (company A):** blocked at sign-in — the account is on hold for age verification
+(reference TS-019f1666-86f4-7542-822b-1af10e69b06e), so `claude.png` is still owed.
+
 ## Two companies, one deployment
 
-| Company | Tier | Database | Connection |
-| --- | --- | --- | --- |
-| A (to be filled in) | shared | `PRODUCTION_DATABASE_URL` | Claude |
-| B (to be filled in) | enterprise | `PRODUCTION_DATABASE_URL_HYPERDRIVE_ENTERSTOCKROOM` | ChatGPT |
+| Company | ID | Tier | Database | Connection |
+| --- | --- | --- | --- | --- |
+| A | `H6A1I88H3TQPukAZXZfEgmTo9jVc1AGP` | shared | `PRODUCTION_DATABASE_URL` | Claude |
+| B | `vfVzSRabnItJd1J0zD3hNaQE45lQlvGF` | enterprise | `PRODUCTION_DATABASE_URL_HYPERDRIVE_ENTERPRISE_STOCKROOM` | ChatGPT |
 
 Both companies are on one signed-in account and are chosen at consent time. Company B is moved
 to the enterprise tier in D1 (`tenants.tier = 'enterprise'`,
-`database_binding_name = 'HYPERDRIVE_ENTERPRISE_STOCKROOM'`) after sign-up, then seeded in its
-dedicated database.
+`database_binding_name = 'HYPERDRIVE_ENTERPRISE_STOCKROOM'`, the binding name in
+`wrangler.jsonc`) after sign-up, then seeded in its dedicated database.
+
+Both production branches were seeded and embedded before testing:
+
+```text
+npm run db:seed -- --production <A>
+npm run db:seed -- --production --database=PRODUCTION_DATABASE_URL_HYPERDRIVE_ENTERPRISE_STOCKROOM <B>
+npm run embed -- --production --shared-org <A> --enterprise-org <B>
+```
+
+Each company ends with 4 customers, 9 products (descriptions embedded), 3 policy documents and
+15 passages in its own database. The `tenants` row for B initially named the binding
+`HYPERDRIVE_ENTERSTOCKROOM`, which does not exist in `wrangler.jsonc`, so every company B call
+would have failed with "Tenant database route is not configured"; the UPDATE above corrected it.
 
 The four handover prompts and their expected results are checked off in the step's submission
 checklist after each client is tested.
