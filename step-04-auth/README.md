@@ -4,6 +4,8 @@ Protect the server so that only signed-in users can use it, and so that every to
 
 > 🏬 **Stockroom's ask:** Stockroom sells to companies, not individuals. Each customer company's staff must sign in and see only their own notes, admins need more rights than members, and Stockroom's bigger prospects already ask whether their staff can sign in with their company accounts (SSO).
 
+> 🎓 **In a class?** This step is part of **class 3 of 15**. Open the [class 3 workspace](../docs/classes/class-03.md) for the day's plan and prompts. In class: instructions 1 to 7, as far as signing in from Claude; an AI-free challenge and a defence rehearsal. At home: signing in from ChatGPT, instructions 8 and 9, a second AI's review, **defence 1**. Class learners submit **milestone 1** after class 3. Studying on your own, or in the hackathon? Follow the step as written and submit once at the end ([semester edition](../docs/semester-edition.md)).
+
 ## Learn first
 
 This bootcamp is the hands-on companion to [The AI Agent Factory](https://agentfactory.panaversity.org/). Study these lessons from the book **before** you start building this step:
@@ -135,11 +137,7 @@ Change the notes tools so each user only sees and changes their own notes, by pr
 
 ```text
 List the cf workers secrets update commands for the needed secrets, which I run in my own terminal and paste each value into, then deploy with cf deploy once I say they're set, and give me a checklist for connecting and signing in from claude.ai, Claude Desktop and ChatGPT.
-
-Before deploying, ask me to find my Cloudflare workers.dev subdomain, then set BETTER_AUTH_URL to https://learn-mcp-step-04.<my-subdomain>.workers.dev and generate a new BETTER_AUTH_SECRET of at least 32 random characters. Tell me the exact `wrangler secret put` commands so I can enter the values in my terminal without sharing them in chat. Then deploy only after I explicitly ask, and give me a checklist for connecting and signing in from claude.ai, Claude Desktop and ChatGPT.
 ```
-
-> **Manual setup:** the account owner supplies the workers.dev subdomain and enters both production values in Wrangler. For local development, copy `.dev.vars.example` to the ignored `.dev.vars` file and generate a different `BETTER_AUTH_SECRET`; never paste either secret into a Claude prompt or commit `.dev.vars`.
 
 > 💡 **Tip: test ChatGPT's sign-in on the deployed server.** ChatGPT identifies itself with a Client ID Metadata Document at `https://chatgpt.com/oauth/client.json`, which your auth server fetches. From `npm run dev` that fetch can get a bot-check page (HTTP 403) instead of the document, while the deployed Worker gets it fine. So you can try Claude locally, but test ChatGPT against your deployed `/mcp` URL.
 
@@ -150,8 +148,6 @@ Review the auth setup for security issues: token validation, redirect URIs, secr
 ```
 
 **9. Optional: add single sign-on for a client company.** You'll need a test identity provider, such as a free Okta developer account or Microsoft Entra ID.
-
-> **Credential handling:** Better Auth stores the OIDC client secret with the SSO provider in the auth database so it can sign users in. Use test IdP credentials for this bootcamp, protect D1 access and backups as secret-bearing, and never put the secret in a prompt, `NOTES.md` or a commit.
 
 ```text
 Read Better Auth's SSO plugin docs and the "sign in with your company (SSO)" section of the book's field guide F3. Add the @better-auth/sso plugin so a company can register its own OIDC (or SAML) identity provider and its staff sign in with their company accounts when they connect the server from Claude or ChatGPT. Keep our own rules for what each signed-in user may do, and explain how SSO and the connector's OAuth sign-in fit together. Then read the Enterprise-Managed Authorization docs linked in this step and write in NOTES.md how it differs from SSO, and what our auth server would need to accept an ID-JAG: check it against the identity provider's published keys, issuer, audience and expiry, map its subject (and email, for existing accounts) to a user and company, then issue our own token. Check whether Better Auth supports it yet, and build it only if it does.
@@ -164,7 +160,7 @@ Read Better Auth's SSO plugin docs and the "sign in with your company (SSO)" sec
 
 ## Practice questions
 
-> 📝 **Practice in the CCDV-F 1.1 style.** Fifteen scenario questions, written like the exam's: each has four options and one right answer. Answer them on your own, without AI and without your code open, in about two minutes each. Write your answers on one line in this step's `NOTES.md` (for example `Practice: 1 B, 2 D, 3 A, …`) before you open the answers, then mark them. They were written for this bootcamp, so they are not the exam's own questions, and they aren't graded: they add nothing to this step's submission checklist. If you miss one, read the book section its answer names. [Step 22](../step-22-know-the-exam/) brings your scores together by exam domain.
+> 📝 **Practice in the CCDV-F 1.1 style.** Fifteen scenario questions, written like the exam's: each has four options and one right answer. Answer them on your own, without AI and without your code open, in about two minutes each. Write your answers on one line in this step's `NOTES.md` (for example `Practice: 1 B, 2 D, 3 A, …`) before you open the answers, then mark them. They were written for this bootcamp, so they are not the exam's own questions, and they aren't graded: they add nothing to this step's submission checklist. If you miss one, read the book section its answer names. [Step 22](../step-22-know-the-exam/) brings your scores together by exam domain. Once you have answered on your own, you can also practise with the [practice-questions skill](../docs/practice-questions.md): ask it for `practice questions for step 4` and it asks one question at a time, marks your answer from the key and explains it, offers this step's book quiz questions, and can write new questions on the step's topics. In a class, practice questions are home work.
 
 **1.** A Claude client calls an MCP server for the first time without a token. Which server response starts the sign-in flow correctly? *Choose one.*
 

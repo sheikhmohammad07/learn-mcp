@@ -26,3 +26,7 @@ step-09-generative-ui-mcp-apps/.deploy-secrets
 hyperdrive.json
 
 /step-10-skills-over-mcp/.generated/
+
+# Python caches from the bootcamp skills
+__pycache__/
+*.pyc
