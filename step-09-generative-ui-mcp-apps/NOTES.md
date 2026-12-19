@@ -10,9 +10,9 @@
 
 ## Client checks
 
-- Claude web: pending deployment and manual check.
-- Claude Desktop: pending deployment and manual check.
-- ChatGPT custom MCP server: pending deployment and manual check.
+- Claude: OrdersTable widget renders in the chat from `list_orders` (see `claude.png`, checked 2026-12-19).
+- ChatGPT custom MCP server: OrdersTable widget renders in the chat with its Load more orders button (see `chatgpt.png`, checked 2026-12-19).
+- In both screenshots the widget follows the host's light theme (no hard-coded colours visible); dark mode not captured yet.
 
 ## Reflection
 
