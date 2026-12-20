@@ -1,4 +1,4 @@
-import { bindings, defineConfig } from "cf/config";
+import { bindings, defineConfig, exports } from "cf/config";
 
 /**
  * Secret-like files were detected but not read or migrated: .dev.vars, .dev.vars.example, .migration.vars, .migration.vars.example. Only `secrets.required` entries are migrated.
@@ -13,6 +13,9 @@ export default defineConfig({
 			"fetch_redirect_error",
 		],
 		entrypoint: "src/index.ts",
+		exports: {
+			UserState: exports.durableObject({ storage: "sqlite" }),
+		},
 		env: {
 			SSO_TRUSTED_IDP_ORIGINS: bindings.text(""),
 			EMBEDDINGS: bindings.text("bge-m3"),
@@ -41,6 +44,10 @@ export default defineConfig({
 				dev: {
 					remote: true,
 				},
+			}),
+			USER_STATE: bindings.durableObject({
+				worker: "learn-mcp-step-11",
+				exportName: "UserState",
 			}),
 		},
 	},

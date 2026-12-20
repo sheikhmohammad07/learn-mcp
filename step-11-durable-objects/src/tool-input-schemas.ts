@@ -5,6 +5,7 @@ import {
   searchOrderOptionsInputSchema,
 } from "./sales";
 import { companyPlaybookSchema } from "./company-playbook";
+import { addToDraftInputSchema } from "./user-state";
 
 export const toolInputSchemas = {
   describe_schema: z.object({}).strict(),
@@ -34,6 +35,10 @@ export const toolInputSchemas = {
     message: "toDate must be later than fromDate.", path: ["toDate"],
   }),
   create_order: createOrderInputSchema,
+  add_to_draft: addToDraftInputSchema,
+  view_draft: z.object({}).strict(),
+  clear_draft: z.object({}).strict(),
+  submit_draft: z.object({}).strict(),
   open_order_form: z.object({}).strict(),
   search_order_options: searchOrderOptionsInputSchema,
   list_company_members: z.object({ limit: z.number().int().min(1).max(100).default(50) }).strict(),

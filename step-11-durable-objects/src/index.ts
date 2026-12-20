@@ -23,7 +23,17 @@ import { createEmbedder, EmbeddingError } from "./embeddings";
 import { findProducts, replacePolicyDocument, searchPolicyPassages, splitPolicyRules } from "./retrieval";
 import { companyPlaybookSchema, defaultCompanyPlaybook, type CompanyPlaybook, type CompanyPlaybookContext } from "./company-playbook";
 import { createSkillsExtension, type CompanyPlaybookLoader } from "./skills";
+import {
+  checkWriteRateLimit,
+  draftViewSchema,
+  submitDraft,
+  userStateStub,
+  type DraftView,
+} from "./user-state";
 import { widgetHtml } from "../.generated/widget-html";
+
+// The Worker's configured entrypoint must export the class the USER_STATE binding names.
+export { UserState } from "./user-state";
 
 const rowSchema = z.record(z.string(), z.unknown());
 const widgetUris = {
@@ -89,6 +99,32 @@ function retrievalErrorResult(error: unknown) {
   if (error instanceof TenantToolError) return errorResult(error.message);
   console.error("Search by meaning failed.");
   return errorResult("The search could not be completed. Check the AI binding and database connection, then try again.");
+}
+
+/** Count one write-tool call for this user; return an error result if they are over the limit. */
+async function enforceWriteRateLimit(tenant: TenantContext) {
+  try {
+    const limit = await checkWriteRateLimit(tenant);
+    return limit.allowed ? null : errorResult(limit.message);
+  } catch (error) {
+    console.error("Write rate limit check failed.", error);
+    return errorResult("The write rate limiter could not be reached. Try again shortly.");
+  }
+}
+
+function draftErrorResult(error: unknown) {
+  if (error instanceof z.ZodError) {
+    const issues = error.issues.map((issue) => `${issue.path.join(".") || "input"}: ${issue.message}`).join(" ");
+    return errorResult(`Invalid draft order. ${issues}`);
+  }
+  console.error("Draft order request failed.");
+  return errorResult("The draft order could not be reached. Try again shortly.");
+}
+
+function formatDraft(draft: DraftView, label: string): string {
+  const items = draft.items.map((item) => `${item.quantity} x product ${item.productId}`).join(", ");
+  const date = draft.orderDate !== undefined ? ` on ${draft.orderDate}` : "";
+  return `${label} for customer ${draft.customerId}${date}: ${items}. Last updated ${draft.updatedAt}.`;
 }
 
 async function loadCompanyPlaybook(tenant: TenantContext): Promise<CompanyPlaybookContext> {
@@ -458,6 +494,8 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
     },
     async ({ documentId, title, content }) => {
       try {
+        const limited = await enforceWriteRateLimit(tenant);
+        if (limited) return limited;
         requireCompanyAdmin(tenant);
         // Normalise line endings before splitting and storing so a cited line
         // number matches the stored document exactly. Embedding is a network
@@ -500,11 +538,126 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
     },
     async ({ customerId, orderDate, items }) => {
       try {
+        const limited = await enforceWriteRateLimit(tenant);
+        if (limited) return limited;
         const input = { customerId, orderDate: orderDate ?? new Date().toISOString().slice(0, 10), items };
         const result = await withTenantDatabase(tenant, env, (client) => createOrder(client, tenant.orgId, input));
         return {
           content: [{ type: "text", text: `Created order ${result.orderId} with ${result.lineCount} line(s), total ${result.total}.` }],
           structuredContent: result,
+        };
+      } catch (error) {
+        return databaseErrorResult(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    "add_to_draft",
+    {
+      title: "Add items to the draft order",
+      description: "Add one or more products to the signed-in user's draft order. A draft is built over several calls and is not a real order until submit_draft succeeds. Each call must name the same customer already on the draft; a product already in the draft has its quantity increased. The draft is private to this user in this company, survives between messages, and expires after 24 hours without a change. Use view_draft to review it or clear_draft to discard it.",
+      inputSchema: toolInputSchemas.add_to_draft,
+      outputSchema: z.object({ draft: draftViewSchema }),
+      annotations: { title: "Add items to the draft order", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    },
+    async ({ customerId, orderDate, items }) => {
+      try {
+        const limited = await enforceWriteRateLimit(tenant);
+        if (limited) return limited;
+        const result = await userStateStub(tenant).addDraftItems({
+          customerId,
+          ...(orderDate !== undefined ? { orderDate } : {}),
+          items,
+        });
+        if (!result.ok) return errorResult(result.message);
+        return {
+          content: [{ type: "text", text: formatDraft(result.draft, "Draft order") }],
+          structuredContent: { draft: result.draft },
+        };
+      } catch (error) {
+        return draftErrorResult(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    "view_draft",
+    {
+      title: "View the draft order",
+      description: "Show the signed-in user's current draft order: customer ID, optional order date, product IDs with quantities, and when it was last changed. Read-only; it does not submit the order and does not count toward write limits.",
+      inputSchema: toolInputSchemas.view_draft,
+      outputSchema: z.object({ draft: draftViewSchema.nullable() }),
+      annotations: { title: "View the draft order", readOnlyHint: true, destructiveHint: false },
+    },
+    async () => {
+      try {
+        const draft = await userStateStub(tenant).getDraft();
+        return {
+          content: [{ type: "text", text: draft ? formatDraft(draft, "Draft order") : "There is no draft order for this user." }],
+          structuredContent: { draft },
+        };
+      } catch (error) {
+        return draftErrorResult(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    "clear_draft",
+    {
+      title: "Clear the draft order",
+      description: "Discard the signed-in user's draft order without creating anything in the database. Refused while a submit is already in progress. Submitted orders are not affected.",
+      inputSchema: toolInputSchemas.clear_draft,
+      outputSchema: z.object({ cleared: z.boolean() }),
+      annotations: { title: "Clear the draft order", readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+    },
+    async () => {
+      try {
+        const limited = await enforceWriteRateLimit(tenant);
+        if (limited) return limited;
+        const result = await userStateStub(tenant).clearDraft();
+        if (!result.ok) return errorResult(result.message);
+        return {
+          content: [{ type: "text", text: result.cleared ? "Cleared the draft order." : "There was no draft order to clear." }],
+          structuredContent: { cleared: result.cleared },
+        };
+      } catch (error) {
+        return draftErrorResult(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    "submit_draft",
+    {
+      title: "Submit the draft order",
+      description: "Create a real order in the signed-in company's database from the user's draft order. Prices come from the current catalog and the whole order commits or not at all. The draft is cleared only after the order is saved; if saving fails the draft stays so the user can fix it. Requires a draft built with add_to_draft.",
+      inputSchema: toolInputSchemas.submit_draft,
+      outputSchema: z.object({ orderId: z.string(), orderDate: z.string(), lineCount: z.number().int(), total: z.string() }),
+      annotations: { title: "Submit the draft order", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    },
+    async () => {
+      try {
+        const limited = await enforceWriteRateLimit(tenant);
+        if (limited) return limited;
+        const result = await submitDraft(userStateStub(tenant), (draft) =>
+          withTenantDatabase(tenant, env, (client) =>
+            createOrder(client, tenant.orgId, {
+              customerId: draft.customerId,
+              ...(draft.orderDate !== undefined ? { orderDate: draft.orderDate } : {}),
+              items: draft.items,
+            })));
+        if (result.status === "empty") {
+          return errorResult("There is no draft order to submit. Add items with add_to_draft first.");
+        }
+        if (result.status === "in_progress") {
+          return errorResult("This draft order is already being submitted. Wait for the first submit to finish.");
+        }
+        const order = result.order;
+        return {
+          content: [{ type: "text", text: `Created order ${order.orderId} from the draft with ${order.lineCount} line(s), total ${order.total}. The draft is cleared.` }],
+          structuredContent: order,
         };
       } catch (error) {
         return databaseErrorResult(error);
@@ -643,6 +796,8 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
     },
     async ({ currency, fiscalYearStartMonth, salesThreshold }) => {
       try {
+        const limited = await enforceWriteRateLimit(tenant);
+        if (limited) return limited;
         requireCompanyAdmin(tenant);
         const settings = await saveCompanySettings(
           tenant,
@@ -671,6 +826,8 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
     },
     async (playbook) => {
       try {
+        const limited = await enforceWriteRateLimit(tenant);
+        if (limited) return limited;
         requireCompanyAdmin(tenant);
         await persistCompanyPlaybook(tenant, playbook);
         return {
@@ -694,6 +851,8 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
     },
     async ({ email }) => {
       try {
+        const limited = await enforceWriteRateLimit(tenant);
+        if (limited) return limited;
         requireCompanyAdmin(tenant);
         const context = await auth.$context;
         const inviter = await context.internalAdapter.findUserById(tenant.userId);
@@ -734,6 +893,8 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
     },
     async ({ email }) => {
       try {
+        const limited = await enforceWriteRateLimit(tenant);
+        if (limited) return limited;
         const adapter = await getOrganizationAdapter();
         const result = await removeCompanyMember(adapter as unknown as OrganizationManagementAdapter, tenant, email);
         return {

@@ -226,23 +226,30 @@ export async function getSalesSummary(
   return result.rows;
 }
 
-const postgresBigintId = z.string()
+export const postgresBigintId = z.string()
   .regex(/^[1-9]\d{0,18}$/, "Use a positive database ID with at most 19 digits.")
   .refine(
     (value) => !/^[1-9]\d{0,18}$/.test(value) || BigInt(value) <= 9_223_372_036_854_775_807n,
     "This ID exceeds PostgreSQL's supported range.",
   );
 
+export const orderItemSchema = z.object({
+  productId: postgresBigintId.describe("A product ID from this company's catalog"),
+  quantity: z.number().int().min(1, "Quantity must be at least 1.").max(10_000, "Quantity cannot exceed 10,000."),
+}).strict();
+
+export const orderItemsSchema = z.array(orderItemSchema)
+  .min(1, "Add at least one order item.")
+  .max(50, "An order can contain at most 50 distinct products.")
+  .refine(
+    (items) => new Set(items.map((item) => item.productId)).size === items.length,
+    "Each product may appear only once; combine its quantities.",
+  );
+
 export const createOrderInputSchema = z.object({
   customerId: postgresBigintId.describe("The signed-in company's customer ID"),
   orderDate: z.iso.date().optional().describe("Order date in YYYY-MM-DD format; defaults to today"),
-  items: z.array(z.object({
-    productId: postgresBigintId.describe("A product ID from this company's catalog"),
-    quantity: z.number().int().min(1, "Quantity must be at least 1.").max(10_000, "Quantity cannot exceed 10,000."),
-  }).strict()).min(1, "Add at least one order item.").max(50, "An order can contain at most 50 distinct products.").refine(
-    (items) => new Set(items.map((item) => item.productId)).size === items.length,
-    "Each product may appear only once; combine its quantities.",
-  ),
+  items: orderItemsSchema,
 }).strict();
 
 export type NewOrder = z.infer<typeof createOrderInputSchema>;
