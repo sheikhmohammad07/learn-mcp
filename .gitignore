@@ -15,6 +15,7 @@ coverage/
 step-09-generative-ui-mcp-apps/.deploy-secrets
 step-10-skills-over-mcp/.deploy-secrets
 step-11-durable-objects/.deploy-secrets
+step-12-queues/.deploy-secrets
 *.vars
 !.dev.vars.example
 .env
@@ -26,9 +27,11 @@ step-11-durable-objects/.deploy-secrets
 
 # Hyperdrive request with a database password (docs/cloudflare-cli-with-your-agent.md)
 hyperdrive.json
+hyperdrive-enterprise.json
 
 /step-10-skills-over-mcp/.generated/
 /step-11-durable-objects/.generated/
+/step-12-queues/.generated/
 
 # Python caches from the bootcamp skills
 __pycache__/
