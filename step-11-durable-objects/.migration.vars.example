@@ -1,0 +1,26 @@
+# Owner connections for migrations and seeding only. DATABASE_URL is the shared dev branch.
+# db:migrate:all reads tenant binding names from AUTH_DB and expects one matching URL per binding.
+DATABASE_URL=postgresql://neondb_owner:password@step-11-dev-host/neondb?sslmode=require
+PRODUCTION_DATABASE_URL=postgresql://neondb_owner:password@step-11-host/neondb?sslmode=require
+# Dedicated tenant: suffix matches its database_binding_name in AUTH_DB.
+DATABASE_URL_HYPERDRIVE_ENTERPRISE_STOCKROOM=postgresql://neondb_owner:password@enterprise-step-11-dev-host/neondb?sslmode=require
+PRODUCTION_DATABASE_URL_HYPERDRIVE_ENTERPRISE_STOCKROOM=postgresql://neondb_owner:password@enterprise-step-11-host/neondb?sslmode=require
+# Set when running migrations to provision each database's connector login.
+CONNECTOR_DATABASE_PASSWORD=replace-with-a-random-password
+CONNECTOR_DATABASE_PASSWORD_HYPERDRIVE_ENTERPRISE_STOCKROOM=replace-with-a-different-random-password
+# Production connector URLs for `cf hyperdrive create ... --caching-disabled`.
+PRODUCTION_CONNECTOR_URL=postgresql://stockroom_step_11_connector:password@step-11-host/neondb?sslmode=require
+PRODUCTION_CONNECTOR_URL_HYPERDRIVE_ENTERPRISE_STOCKROOM=postgresql://stockroom_step_11_connector:password@enterprise-step-11-host/neondb?sslmode=require
+# Local `npm run dev` uses the step-11-dev branches through these overrides.
+CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE=postgresql://stockroom_step_11_connector:password@step-11-dev-host/neondb?sslmode=require
+CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE_ENTERPRISE_STOCKROOM=postgresql://stockroom_step_11_connector:password@enterprise-step-11-dev-host/neondb?sslmode=require
+# `npm run embed` calls Workers AI from this machine. The token must be named
+# WORKERS_AI_API_TOKEN, not CLOUDFLARE_API_TOKEN: the CLI reads the latter and
+# would use it for deploys too. Give it Workers AI Read and Edit.
+CLOUDFLARE_ACCOUNT_ID=replace-with-your-cloudflare-account-id
+WORKERS_AI_API_TOKEN=replace-with-a-workers-ai-api-token
+# The companies that receive the shared and enterprise policy fixtures.
+# Both default to demo-stockroom in their own database; pass --shared-org and
+# --enterprise-org (or set these) once your own companies exist.
+EMBED_SHARED_ORG_ID=demo-stockroom
+EMBED_ENTERPRISE_ORG_ID=demo-stockroom
