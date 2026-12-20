@@ -6,6 +6,7 @@ import {
 } from "./sales";
 import { companyPlaybookSchema } from "./company-playbook";
 import { addToDraftInputSchema } from "./user-state";
+import { bulkImportOrdersInputSchema, getImportStatusInputSchema } from "./imports";
 
 export const toolInputSchemas = {
   describe_schema: z.object({}).strict(),
@@ -68,4 +69,6 @@ export const toolInputSchemas = {
     content: z.string().min(1).max(20_000, "Keep the policy document to 20,000 characters or fewer; split a longer policy into separate documents.")
       .describe("The full policy document in Markdown: a '# Title' line followed by numbered rules like '1. ...'."),
   }).strict(),
+  bulk_import_orders: bulkImportOrdersInputSchema,
+  get_import_status: getImportStatusInputSchema,
 };

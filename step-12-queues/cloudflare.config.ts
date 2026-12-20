@@ -1,4 +1,4 @@
-import { bindings, defineConfig, exports } from "cf/config";
+import { bindings, defineConfig, exports, triggers } from "cf/config";
 
 /**
  * Secret-like files were detected but not read or migrated: .dev.vars, .dev.vars.example, .migration.vars, .migration.vars.example. Only `secrets.required` entries are migrated.
@@ -23,22 +23,25 @@ export default defineConfig({
 			BETTER_AUTH_URL: bindings.secret(),
 			AUTH_DB: bindings.d1({
 				name: "learn-mcp-step-12-auth",
-				id: "7fa473da-f4e1-479d-812d-e428f711eb22",
+				id: "8f524a01-6516-4a48-99c1-6179b05fb7e5",
 			}),
 			HYPERDRIVE: bindings.hyperdrive({
-				id: "PASTE-STEP-12-SHARED-HYPERDRIVE-ID",
+				id: "c9269e224d8d431cb2d28d77308e8984",
 				dev: {
 					connectionString: "postgresql://test:test@127.0.0.1:5432/learn_mcp_test",
 				},
 			}),
 			HYPERDRIVE_ENTERPRISE_STOCKROOM: bindings.hyperdrive({
-				id: "PASTE-STEP-12-ENTERPRISE-HYPERDRIVE-ID",
+				id: "69f9e23bad104788b441629751cf65ab",
 				dev: {
 					connectionString: "postgresql://test:test@127.0.0.1:5432/learn_mcp_test",
 				},
 			}),
 			SETTINGS_KV: bindings.kv({
-				id: "256efea9cd49481886ad3117a3a658fb",
+				id: "5187b01d4c2f44f3b164460c061118c0",
+			}),
+			ORDER_IMPORTS_QUEUE: bindings.queue({
+				name: "learn-mcp-step-12-order-imports",
 			}),
 			AI: bindings.ai({
 				dev: {
@@ -50,5 +53,21 @@ export default defineConfig({
 				exportName: "UserState",
 			}),
 		},
+		triggers: [
+			triggers.queue({
+				name: "learn-mcp-step-12-order-imports",
+				deadLetterQueue: "learn-mcp-step-12-order-imports-dlq",
+				maxBatchSize: 10,
+				maxBatchTimeout: 5,
+				maxRetries: 5,
+				retryDelay: 30,
+			}),
+			triggers.queue({
+				name: "learn-mcp-step-12-order-imports-dlq",
+				maxBatchSize: 10,
+				maxBatchTimeout: 5,
+				maxRetries: 3,
+			}),
+		],
 	},
 });

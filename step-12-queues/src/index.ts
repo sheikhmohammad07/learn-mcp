@@ -13,9 +13,22 @@ import {
   type SSORegistrationDeps,
 } from "./sso-registration";
 import { listCompanyMembers } from "./tenant-security";
-import { resolveTenantContext, tenantKey, type TenantContext } from "./tenant";
+import { createTenantEnvelope, resolveTenantContext, tenantKey, type TenantContext } from "./tenant";
 import { toolInputSchemas } from "./tool-input-schemas";
 import { withTenantDatabase } from "./tenant-db";
+import {
+  IMPORT_ALLOWED_ROLES,
+  IMPORT_BATCH_SIZE,
+  MAX_FAILURES_SHOWN,
+  ImportValidationError,
+  buildImportMessages,
+  createImportRecord,
+  getImportStatus,
+  importStatusSchema,
+  parseOrdersCsv,
+  refuseImportRecord,
+} from "./imports";
+import { handleImportQueueBatch } from "./import-queue";
 import { answerBusinessQuestion, businessQuestions, compareSalesDesigns, createOrder, describeSalesSchema, getSalesSummary, listOrders, searchOrderOptions } from "./sales";
 import { companySettingsSchema, defaultCompanySettings, getCompanySettings, saveCompanySettings, type CompanySettings } from "./company-settings";
 import { inviteCompanyMember, listMyCompanies, removeCompanyMember, requireCompanyAdmin, TenantToolError, type OrganizationManagementAdapter } from "./company-management";
@@ -665,6 +678,118 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
     },
   );
 
+  server.registerTool(
+    "bulk_import_orders",
+    {
+      title: "Bulk import company orders",
+      description: `Queue a CSV of orders to import in the background for the signed-in company. The CSV must start with the header order_date,customer_email,product_sku,quantity (columns in any order), have at most 1,000 data rows and 100,000 characters, and use ISO dates (YYYY-MM-DD), existing customer emails and product SKUs, and whole-number quantities from 1 to 10,000. This tool validates the file shape, records the import, queues batches of ${IMPORT_BATCH_SIZE} rows, and returns an import ID straight away without waiting for orders to be written. Rows that are invalid or do not match a customer or product are recorded as failed rows and reported by get_import_status. Row numbers count data rows after the header, so the first data row is row 1.`,
+      inputSchema: toolInputSchemas.bulk_import_orders,
+      outputSchema: z.object({
+        importId: z.string(),
+        status: z.literal("queued"),
+        totalRows: z.number().int(),
+        batchCount: z.number().int(),
+      }),
+      annotations: { title: "Bulk import company orders", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    },
+    async ({ csv }) => {
+      try {
+        const limited = await enforceWriteRateLimit(tenant);
+        if (limited) return limited;
+        if (!IMPORT_ALLOWED_ROLES.has(tenant.role)) {
+          return errorResult("Forbidden (403): your company role does not allow importing orders.");
+        }
+
+        let parsed: ReturnType<typeof parseOrdersCsv>;
+        try {
+          parsed = parseOrdersCsv(csv);
+        } catch (error) {
+          if (error instanceof ImportValidationError) return errorResult(error.message);
+          throw error;
+        }
+
+        const importId = crypto.randomUUID();
+        const envelope = createTenantEnvelope(tenant, crypto.randomUUID());
+        await withTenantDatabase(tenant, env, (client) =>
+          createImportRecord(client, tenant.orgId, {
+            importId,
+            createdBy: tenant.userId,
+            totalRows: parsed.rows.length,
+          }));
+
+        const messages = buildImportMessages({ importId, rows: parsed.rows, tenant: envelope });
+        try {
+          await env.ORDER_IMPORTS_QUEUE.sendBatch(messages.map((body) => ({ body })));
+        } catch (error) {
+          console.error("Order import could not be queued.", error);
+          await withTenantDatabase(tenant, env, (client) =>
+            refuseImportRecord(
+              client,
+              tenant.orgId,
+              importId,
+              tenant.userId,
+              "The import could not be queued. Start the import again.",
+            )).catch(() => undefined);
+          return errorResult("The import could not be queued, so no orders were imported. Try again shortly.");
+        }
+
+        return {
+          content: [{
+            type: "text" as const,
+            text: `Queued import ${importId}: ${parsed.rows.length} row${parsed.rows.length === 1 ? "" : "s"} in ${messages.length} batch${messages.length === 1 ? "" : "es"}. It runs in the background. Call get_import_status with importId ${importId} to check progress and failed rows.`,
+          }],
+          structuredContent: {
+            importId,
+            status: "queued" as const,
+            totalRows: parsed.rows.length,
+            batchCount: messages.length,
+          },
+        };
+      } catch (error) {
+        console.error("Bulk order import request failed.", error);
+        return errorResult("The import could not be started. Check the database connection and try again.");
+      }
+    },
+  );
+
+  server.registerTool(
+    "get_import_status",
+    {
+      title: "Get order import status",
+      description: `Report the progress of an order import started by the signed-in user in the signed-in company: total rows, rows done, rows failed, rows pending, whether it is finished, and up to ${MAX_FAILURES_SHOWN} failed rows with their row numbers and reasons. Call it after bulk_import_orders until finished is true. Only imports started by this user are visible; another user's or another company's import ID is reported as not found.`,
+      inputSchema: toolInputSchemas.get_import_status,
+      outputSchema: importStatusSchema,
+      annotations: { title: "Get order import status", readOnlyHint: true, destructiveHint: false },
+    },
+    async ({ importId }) => {
+      try {
+        const status = await withTenantDatabase(tenant, env, (client) =>
+          getImportStatus(client, tenant.orgId, tenant.userId, importId));
+        if (!status) {
+          return errorResult(`Import ${importId} was not found for the signed-in user in this company.`);
+        }
+        const lines = [
+          `Import ${status.importId}: ${status.status}. ${status.rowsDone} of ${status.totalRows} row${status.totalRows === 1 ? "" : "s"} imported, ${status.rowsFailed} failed, ${status.rowsPending} pending.`,
+        ];
+        if (status.refusalReason) lines.push(`Refused: ${status.refusalReason}`);
+        lines.push(status.finished ? "The import is finished." : "The import is still running; check again shortly.");
+        if (status.rowsFailed > 0) {
+          lines.push(status.failureSummary);
+          for (const failure of status.failures) {
+            lines.push(`- Row ${failure.rowNumber}: ${failure.reason}`);
+          }
+        }
+        return {
+          content: [{ type: "text" as const, text: lines.join("\n") }],
+          structuredContent: status,
+        };
+      } catch (error) {
+        console.error("Import status request failed.", error);
+        return errorResult("The import status could not be read. Check the database connection and try again.");
+      }
+    },
+  );
+
   registerAppTool(server,
     "open_order_form",
     {
@@ -982,5 +1107,8 @@ export default {
     if (request.method === "GET" && path === "/sso/company") return companySSOSummaryResponse(ssoRegistrationDeps, request);
     if (request.method === "POST" && path === "/sso/register") return registerSSOProviderResponse(ssoRegistrationDeps, request);
     return auth.handler(request);
+  },
+  async queue(batch: MessageBatch<unknown>, workerEnv: Env, _ctx: ExecutionContext): Promise<void> {
+    await handleImportQueueBatch(batch, workerEnv);
   },
 } satisfies ExportedHandler<Env>;

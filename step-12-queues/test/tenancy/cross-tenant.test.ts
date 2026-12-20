@@ -310,6 +310,10 @@ describe("Step 12 cross-tenant matrix", () => {
         title: "Discounts",
         content: "# Discounts\n\n1. New customers get 10 percent off a first order.\n",
       },
+      bulk_import_orders: {
+        csv: "order_date,customer_email,product_sku,quantity\n2026-01-10,matrix-a@example.test,MATRIX-A,1\n",
+      },
+      get_import_status: { importId: "11111111-1111-4111-8111-111111111111" },
     };
     expect(Object.keys(toolInputSchemas).sort()).toEqual(Object.keys(validInputs).sort());
     for (const [toolName, schema] of Object.entries(toolInputSchemas)) {
