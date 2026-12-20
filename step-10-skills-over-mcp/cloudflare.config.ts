@@ -20,22 +20,22 @@ export default defineConfig({
 			BETTER_AUTH_URL: bindings.secret(),
 			AUTH_DB: bindings.d1({
 				name: "learn-mcp-step-10-auth",
-				id: "REPLACE_WITH_STEP_10_AUTH_D1_ID",
+				id: "d538bd74-7f08-46d9-a7de-8163be6ed86b",
 			}),
 			HYPERDRIVE: bindings.hyperdrive({
-				id: "REPLACE_WITH_STEP_10_SHARED_HYPERDRIVE_ID",
+				id: "ec11916a0cd84ebaab8d05d216980aec",
 				dev: {
 					connectionString: "postgresql://test:test@127.0.0.1:5432/learn_mcp_test",
 				},
 			}),
 			HYPERDRIVE_ENTERPRISE_STOCKROOM: bindings.hyperdrive({
-				id: "REPLACE_WITH_STEP_10_ENTERPRISE_HYPERDRIVE_ID",
+				id: "2785d8ebc7194382815131b1c3e7bddc",
 				dev: {
 					connectionString: "postgresql://test:test@127.0.0.1:5432/learn_mcp_test",
 				},
 			}),
 			SETTINGS_KV: bindings.kv({
-				id: "REPLACE_WITH_STEP_10_SETTINGS_KV_ID",
+				id: "7cf53a1bc96245eca76b40e629bd4663",
 			}),
 			AI: bindings.ai({
 				dev: {
