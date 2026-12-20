@@ -26,13 +26,13 @@ export default defineConfig({
 				id: "19ccdfc2-ed2f-4413-8593-e67077cbca32",
 			}),
 			HYPERDRIVE: bindings.hyperdrive({
-				id: "PLACEHOLDER-STEP-11-HYPERDRIVE-ID",
+				id: "a091d55dc883461fbc9a9bf073f2e96d",
 				dev: {
 					connectionString: "postgresql://test:test@127.0.0.1:5432/learn_mcp_test",
 				},
 			}),
 			HYPERDRIVE_ENTERPRISE_STOCKROOM: bindings.hyperdrive({
-				id: "PLACEHOLDER-STEP-11-HYPERDRIVE-ENTERPRISE-ID",
+				id: "3db6932b01fb4f29930601d0bec8f011",
 				dev: {
 					connectionString: "postgresql://test:test@127.0.0.1:5432/learn_mcp_test",
 				},
