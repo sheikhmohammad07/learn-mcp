@@ -238,16 +238,16 @@ describe("sales report workflow", () => {
         calls.push(sql);
         if (sql.includes("FROM public.sales_reports")) return { rows: [recordRow(record)], rowCount: 1 };
         if (sql.includes("DELETE FROM public.sales_report_lines")) return { rows: [], rowCount: 0 };
-        if (sql.includes("UPDATE public.sales_reports") && sql.includes("SET status = 'awaiting_approval'")) {
+        if (sql.includes("UPDATE public.sales_reports") && sql.includes("SET status = 'expired'")) {
+          record.status = "expired";
+          record.currentStep = "approval window expired";
+          record.refusalReason = String(values[2] ?? "");
+          return { rows: [], rowCount: 1 };
+        }
+        if (sql.includes("UPDATE public.sales_reports") && sql.includes("SET summary =")) {
           record.status = "awaiting_approval";
           record.currentStep = "waiting for manager approval";
           record.summary = JSON.parse(String(values[2] ?? "null"));
-          return { rows: [], rowCount: 1 };
-        }
-        if (sql.includes("UPDATE public.sales_reports") && sql.includes("SET status = 'expired'")) {
-          record.status = "expired";
-          record.refusalReason = String(values[2] ?? "");
-          record.currentStep = "approval window expired";
           return { rows: [], rowCount: 1 };
         }
         if (sql.includes("UPDATE public.sales_reports")) return { rows: [], rowCount: 1 };
