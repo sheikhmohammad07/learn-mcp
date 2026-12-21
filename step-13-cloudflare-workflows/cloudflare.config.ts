@@ -15,6 +15,7 @@ export default defineConfig({
 		entrypoint: "src/index.ts",
 		exports: {
 			UserState: exports.durableObject({ storage: "sqlite" }),
+			GenerateSalesReportWorkflow: exports.workflow({ name: "generate-sales-report" }),
 		},
 		env: {
 			SSO_TRUSTED_IDP_ORIGINS: bindings.text(""),
@@ -42,6 +43,11 @@ export default defineConfig({
 			}),
 			ORDER_IMPORTS_QUEUE: bindings.queue({
 				name: "learn-mcp-step-13-order-imports",
+			}),
+			SALES_REPORT_WORKFLOW: bindings.workflow({
+				name: "generate-sales-report",
+				worker: "learn-mcp-step-13",
+				exportName: "GenerateSalesReportWorkflow",
 			}),
 			AI: bindings.ai({
 				dev: {

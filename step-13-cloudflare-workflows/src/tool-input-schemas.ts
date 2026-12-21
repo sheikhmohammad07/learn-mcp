@@ -7,6 +7,11 @@ import {
 import { companyPlaybookSchema } from "./company-playbook";
 import { addToDraftInputSchema } from "./user-state";
 import { bulkImportOrdersInputSchema, getImportStatusInputSchema } from "./imports";
+import {
+  approveReportInputSchema,
+  getReportStatusInputSchema,
+  startSalesReportInputSchema,
+} from "./reports";
 
 export const toolInputSchemas = {
   describe_schema: z.object({}).strict(),
@@ -71,4 +76,7 @@ export const toolInputSchemas = {
   }).strict(),
   bulk_import_orders: bulkImportOrdersInputSchema,
   get_import_status: getImportStatusInputSchema,
+  start_sales_report: startSalesReportInputSchema,
+  get_report_status: getReportStatusInputSchema,
+  approve_report: approveReportInputSchema,
 };

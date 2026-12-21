@@ -32,6 +32,9 @@ const validInputs: Record<keyof typeof toolInputSchemas, Record<string, unknown>
     csv: "order_date,customer_email,product_sku,quantity\n2026-01-10,member@example.com,P-101,1\n",
   },
   get_import_status: { importId: "11111111-1111-4111-8111-111111111111" },
+  start_sales_report: { year: 2025 },
+  get_report_status: { runId: "11111111-1111-4111-8111-111111111111" },
+  approve_report: { runId: "11111111-1111-4111-8111-111111111111" },
 };
 
 describe("tool tenant identity inputs", () => {

@@ -43,10 +43,20 @@ import {
   userStateStub,
   type DraftView,
 } from "./user-state";
+import {
+  approveReportForTenant,
+  approveReportOutputSchema,
+  formatReportStatusText,
+  getReportStatusForTenant,
+  reportStatusViewSchema,
+  startReportForTenant,
+  startSalesReportOutputSchema,
+} from "./reports";
 import { widgetHtml } from "../.generated/widget-html";
 
 // The Worker's configured entrypoint must export the class the USER_STATE binding names.
 export { UserState } from "./user-state";
+export { GenerateSalesReportWorkflow } from "./sales-report-workflow";
 
 const rowSchema = z.record(z.string(), z.unknown());
 const widgetUris = {
@@ -786,6 +796,87 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
       } catch (error) {
         console.error("Import status request failed.", error);
         return errorResult("The import status could not be read. Check the database connection and try again.");
+      }
+    },
+  );
+
+  server.registerTool(
+    "start_sales_report",
+    {
+      title: "Start a sales report",
+      description: "Start a durable monthly sales report for the signed-in company. This queues a Workflow that reads orders by page, computes totals, and waits for manager approval before publishing. It returns a run ID right away; call get_report_status with that run ID to follow progress, and approve_report when an admin is ready to publish.",
+      inputSchema: toolInputSchemas.start_sales_report,
+      outputSchema: startSalesReportOutputSchema,
+      annotations: { title: "Start a sales report", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    },
+    async ({ year }) => {
+      try {
+        const limited = await enforceWriteRateLimit(tenant);
+        if (limited) return limited;
+        const result = await startReportForTenant(tenant, year, env);
+        if (!result.ok) return errorResult(result.message);
+        return {
+          content: [{
+            type: "text" as const,
+            text: `Queued sales report ${result.runId} for ${result.year}. Call get_report_status with runId ${result.runId} to follow its progress.`,
+          }],
+          structuredContent: result,
+        };
+      } catch (error) {
+        console.error("Sales report could not be started.", error);
+        return errorResult("The sales report could not be started. Check the database connection and try again.");
+      }
+    },
+  );
+
+  server.registerTool(
+    "get_report_status",
+    {
+      title: "Get sales report status",
+      description: "Read the current status of a sales report started for the signed-in company. Returns the report status, the current step, and the short summary when it is ready. Only reports that belong to this company are visible; another company's run ID is reported as not found.",
+      inputSchema: toolInputSchemas.get_report_status,
+      outputSchema: reportStatusViewSchema,
+      annotations: { title: "Get sales report status", readOnlyHint: true, destructiveHint: false },
+    },
+    async ({ runId }) => {
+      try {
+        const status = await getReportStatusForTenant(tenant, runId, env);
+        if (!status) {
+          return errorResult(`Report ${runId} was not found for this company.`);
+        }
+        return {
+          content: [{ type: "text" as const, text: formatReportStatusText(status) }],
+          structuredContent: status,
+        };
+      } catch (error) {
+        console.error("Sales report status could not be read.", error);
+        return errorResult("The sales report status could not be read. Check the database connection and try again.");
+      }
+    },
+  );
+
+  server.registerTool(
+    "approve_report",
+    {
+      title: "Approve a sales report",
+      description: "Approve a sales report that is waiting for manager approval. Only a company admin may approve, and the report must belong to the signed-in company. Approval sends an event to the Workflow; the Workflow re-checks the approver's and starter's current authority before publishing and may refuse the report if that authority was removed.",
+      inputSchema: toolInputSchemas.approve_report,
+      outputSchema: approveReportOutputSchema,
+      annotations: { title: "Approve a sales report", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    },
+    async ({ runId }) => {
+      try {
+        const limited = await enforceWriteRateLimit(tenant);
+        if (limited) return limited;
+        const result = await approveReportForTenant(tenant, runId, env);
+        if (!result.ok) return errorResult(result.message);
+        return {
+          content: [{ type: "text" as const, text: result.message }],
+          structuredContent: { runId: result.runId, approvalSent: true as const, message: result.message },
+        };
+      } catch (error) {
+        console.error("Sales report approval could not be sent.", error);
+        return errorResult("The approval could not be sent. Check the workflow status and try again.");
       }
     },
   );
