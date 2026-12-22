@@ -6,19 +6,26 @@ import {
   REPORT_FAILURE_NEXT_ACTION,
   SALES_REPORT_APPROVAL_EVENT,
   SALES_REPORT_APPROVAL_TIMEOUT,
+  SALES_REPORT_CONFIRMATION_EVENT,
+  SALES_REPORT_CONFIRMATION_TIMEOUT,
   approvalEventPayloadSchema,
+  confirmationEventPayloadSchema,
   computeCustomerTotals,
   computeMonthlyTotals,
   computeProductTotals,
   expireReport,
+  markReportCancelled,
   markReportFailed,
   prepareReport,
   publishReport,
   readOrdersPage,
+  recordReportConfirmationAnswer,
   refuseReport,
+  requestReportConfirmation,
   salesReportWorkflowParamsSchema,
   saveReportSummary,
   type ApprovalEventPayload,
+  type ConfirmationEventPayload,
   type OrderPageResult,
   type SalesReportSummary,
   type SalesReportWorkflowParams,
@@ -50,12 +57,15 @@ const defaultDeps: WorkflowDeps = {
 
 export type SalesReportWorkflowResult =
   | { runId: string; status: "published"; summary: SalesReportSummary | null }
-  | { runId: string; status: "refused" | "expired" | "failed"; reason: string };
+  | { runId: string; status: "refused" | "expired" | "failed" | "cancelled"; reason: string };
 
 type PreparedRun = {
   route: TenantRoute;
   reportId: string;
   year: number;
+  periodStart: string;
+  periodEnd: string;
+  monthCount: number;
   starterId: string;
 };
 
@@ -109,7 +119,7 @@ export async function runSalesReportWorkflow(
   try {
     const prepared = await step.do("prepare report", async (): Promise<
       | { ok: true; run: PreparedRun }
-      | { ok: false; status: "refused" | "expired"; reason: string }
+      | { ok: false; status: "refused" | "expired" | "cancelled"; reason: string }
     > => {
       currentStep = "prepare report";
       const resolvedRoute = await deps.resolveRoute(bindings.AUTH_DB, input.tenant.orgId);
@@ -136,6 +146,9 @@ export async function runSalesReportWorkflow(
           if (result.status === "expired") {
             return { ok: false as const, status: "expired" as const, reason: result.refusalReason ?? "The approval window expired." };
           }
+          if (result.status === "cancelled") {
+            return { ok: false as const, status: "cancelled" as const, reason: result.refusalReason ?? "The report was cancelled." };
+          }
           return {
             ok: false as const,
             status: "refused" as const,
@@ -148,6 +161,9 @@ export async function runSalesReportWorkflow(
             route: resolvedRoute,
             reportId,
             year: result.year,
+            periodStart: result.fromDate,
+            periodEnd: result.toDate,
+            monthCount: result.monthCount,
             starterId: input.tenant.userId,
           },
         };
@@ -160,6 +176,71 @@ export async function runSalesReportWorkflow(
     route = prepared.run.route;
     const run = prepared.run;
 
+    if (run.monthCount > 12) {
+      currentStep = "wait for report confirmation";
+      const confirmationRequest = await step.do("request large report confirmation", async () => {
+        const inputRequestId = `${reportId}:confirm`;
+        const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+        await inTenant(deps, bindings, run.route, (client) =>
+          requestReportConfirmation(client, run.route.orgId, reportId, {
+            inputRequestId,
+            expiresAt,
+            estimatedOrderCount: null,
+          }));
+        return { inputRequestId, expiresAt };
+      });
+      const inputRequestId = confirmationRequest.inputRequestId;
+
+      let confirmation: ConfirmationEventPayload;
+      try {
+        const event = await step.waitForEvent<ConfirmationEventPayload>("wait for report confirmation", {
+          type: SALES_REPORT_CONFIRMATION_EVENT,
+          timeout: SALES_REPORT_CONFIRMATION_TIMEOUT,
+        });
+        const payload = confirmationEventPayloadSchema.safeParse(event.payload);
+        if (!payload.success || payload.data.inputRequestId !== inputRequestId) {
+          throw nonRetryable("The confirmation event payload was invalid.");
+        }
+        confirmation = payload.data;
+      } catch (error) {
+        if (error instanceof NonRetryableError) throw error;
+        const reason = "The confirmation window expired before the report was confirmed.";
+        currentStep = "mark confirmation expired";
+        await step.do("mark confirmation expired", async () =>
+          inTenant(deps, bindings, run.route, (client) => expireReport(client, run.route.orgId, reportId, reason)));
+        return { runId: reportId, status: "expired", reason };
+      }
+
+      currentStep = "record report confirmation";
+      const recorded = await step.do("record report confirmation", async () =>
+        inTenant(deps, bindings, run.route, async (client) => {
+          const starterRole = await deps.lookupRole(bindings.AUTH_DB, run.starterId, run.route.orgId);
+          if (starterRole === null) {
+            const reason = "The user who started this report was removed while it waited for confirmation.";
+            await markReportCancelled(client, run.route.orgId, reportId, reason);
+            return { outcome: "cancelled" as const, reason };
+          }
+          if (confirmation.confirmedBy !== run.starterId) {
+            const reason = "The confirmation came from a different user than the one who started the report.";
+            await refuseReport(client, run.route.orgId, reportId, reason);
+            return { outcome: "refused" as const, reason };
+          }
+          await recordReportConfirmationAnswer(client, run.route.orgId, reportId, {
+            choice: confirmation.choice,
+            answeredBy: confirmation.confirmedBy,
+            inputRequestId,
+          });
+          if (confirmation.choice === "declined") {
+            const reason = "The report was cancelled because the starter declined the large-report confirmation.";
+            await markReportCancelled(client, run.route.orgId, reportId, reason);
+            return { outcome: "cancelled" as const, reason };
+          }
+          return { outcome: "continue" as const, reason: null as string | null };
+        }));
+      if (recorded.outcome === "cancelled") return { runId: reportId, status: "cancelled", reason: recorded.reason ?? "The report was cancelled." };
+      if (recorded.outcome === "refused") return { runId: reportId, status: "refused", reason: recorded.reason ?? "The report was refused." };
+    }
+
     let cursor: { orderDate: string; orderId: number } | undefined;
     for (let pageNumber = 1; pageNumber <= MAX_REPORT_PAGES; pageNumber += 1) {
       const pageName = `read orders page ${pageNumber}`;
@@ -170,6 +251,8 @@ export async function runSalesReportWorkflow(
             reportId,
             year: run.year,
             pageNumber,
+            fromDate: run.periodStart,
+            toDate: run.periodEnd,
             ...(cursor ? { cursor } : {}),
           })));
       if (!page.hasMore) break;
@@ -243,6 +326,12 @@ export async function runSalesReportWorkflow(
         if (result.status === "missing") {
           throw nonRetryable("The sales report record was not found during publish.");
         }
+        if (result.status === "cancelled") {
+          return { status: "cancelled" as const, summary: result.summary, reason: result.reason ?? "The report was cancelled." };
+        }
+        if (result.status === "expired") {
+          return { status: "expired" as const, summary: result.summary, reason: result.reason ?? "The report expired." };
+        }
         return {
           status: "refused" as const,
           summary: result.summary,
@@ -252,6 +341,12 @@ export async function runSalesReportWorkflow(
 
     if (published.status === "published") {
       return { runId: reportId, status: "published", summary: published.summary ?? summary };
+    }
+    if (published.status === "cancelled") {
+      return { runId: reportId, status: "cancelled", reason: published.reason ?? "The report was cancelled." };
+    }
+    if (published.status === "expired") {
+      return { runId: reportId, status: "expired", reason: published.reason ?? "The report expired." };
     }
     return { runId: reportId, status: "refused", reason: published.reason ?? "The report was refused." };
   } catch (error) {

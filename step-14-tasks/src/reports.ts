@@ -10,27 +10,112 @@ import { withTenantDatabase } from "./tenant-db";
 
 export const REPORT_PAGE_SIZE = 100;
 export const MAX_REPORT_PAGES = 1_000;
+export const MAX_REPORT_MONTHS = 24;
 export const SALES_REPORT_APPROVAL_EVENT = "sales-report-approved";
 export const SALES_REPORT_APPROVAL_TIMEOUT = "7 days";
+export const SALES_REPORT_CONFIRMATION_EVENT = "sales-report-confirmed";
+export const SALES_REPORT_CONFIRMATION_TIMEOUT = "1 day";
 export const REPORT_FAILURE_NEXT_ACTION = "Start a new sales report.";
 
 export const reportStatuses = [
   "queued",
   "running",
+  "awaiting_confirmation",
   "awaiting_approval",
   "published",
   "refused",
   "expired",
   "failed",
+  "cancelled",
 ] as const;
 export type ReportStatus = (typeof reportStatuses)[number];
 
-const terminalStatuses: ReadonlySet<ReportStatus> = new Set(["published", "refused", "expired", "failed"]);
+const terminalStatuses: ReadonlySet<ReportStatus> = new Set([
+  "published",
+  "refused",
+  "expired",
+  "failed",
+  "cancelled",
+]);
+
+function monthOrdinal(year: number, month: number): number {
+  return year * 12 + (month - 1);
+}
+
+function parseMonthKey(value: string): { year: number; month: number } {
+  const [yearText = "0", monthText = "0"] = value.split("-");
+  return { year: Number(yearText), month: Number(monthText) };
+}
 
 export const startSalesReportInputSchema = z.object({
   year: z.number().int().min(2000).max(2100).default(2025)
     .describe("Calendar year to report on; defaults to 2025, which contains the sample sales"),
 }).strict();
+
+export const reportMonthSchema = z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/, "Use YYYY-MM, for example 2025-01.");
+
+export const generateSalesReportInputSchema = z.union([
+  z.object({
+    year: z.number().int().min(2000).max(2100).default(2025)
+      .describe("Calendar year to report on; defaults to 2025, which contains the sample sales"),
+  }).strict(),
+  z.object({
+    startMonth: reportMonthSchema.describe("First month of the report, as YYYY-MM"),
+    endMonth: reportMonthSchema.describe("Last month of the report, as YYYY-MM, included in the report"),
+  }).strict().refine((value) => {
+    const start = parseMonthKey(value.startMonth);
+    const end = parseMonthKey(value.endMonth);
+    return monthOrdinal(start.year, start.month) <= monthOrdinal(end.year, end.month);
+  }, { message: "endMonth must be on or after startMonth.", path: ["endMonth"] }).refine((value) => {
+    const start = parseMonthKey(value.startMonth);
+    const end = parseMonthKey(value.endMonth);
+    return monthOrdinal(end.year, end.month) - monthOrdinal(start.year, start.month) + 1 <= MAX_REPORT_MONTHS;
+  }, { message: `A sales report can cover at most ${MAX_REPORT_MONTHS} months.`, path: ["endMonth"] }),
+]);
+
+export type GenerateSalesReportInput = z.infer<typeof generateSalesReportInputSchema>;
+
+export type ReportPeriod = {
+  readonly year: number;
+  readonly periodStart: string;
+  readonly periodEnd: string;
+  readonly monthCount: number;
+};
+
+/** Turn a single year or an inclusive YYYY-MM range into half-open report dates. */
+export function resolveReportPeriod(input: GenerateSalesReportInput): ReportPeriod {
+  if ("startMonth" in input) {
+    const start = parseMonthKey(input.startMonth);
+    const end = parseMonthKey(input.endMonth);
+    const startOrdinal = monthOrdinal(start.year, start.month);
+    const endOrdinal = monthOrdinal(end.year, end.month);
+    if (endOrdinal < startOrdinal) throw new RangeError("endMonth must be on or after startMonth.");
+    const monthCount = endOrdinal - startOrdinal + 1;
+    if (monthCount > MAX_REPORT_MONTHS) {
+      throw new RangeError(`A sales report can cover at most ${MAX_REPORT_MONTHS} months.`);
+    }
+    const endYear = end.month === 12 ? end.year + 1 : end.year;
+    const endMonth = end.month === 12 ? 1 : end.month + 1;
+    return {
+      year: start.year,
+      periodStart: `${input.startMonth}-01`,
+      periodEnd: `${endYear}-${String(endMonth).padStart(2, "0")}-01`,
+      monthCount,
+    };
+  }
+  return {
+    year: input.year,
+    periodStart: `${input.year}-01-01`,
+    periodEnd: `${input.year + 1}-01-01`,
+    monthCount: 12,
+  };
+}
+
+export function monthCountBetween(periodStart: string, periodEnd: string): number {
+  const start = parseMonthKey(periodStart.slice(0, 7));
+  const end = parseMonthKey(periodEnd.slice(0, 7));
+  return monthOrdinal(end.year, end.month) - monthOrdinal(start.year, start.month);
+}
 
 export const getReportStatusInputSchema = z.object({
   runId: z.uuid().describe("The report run ID returned by start_sales_report"),
@@ -58,6 +143,14 @@ export const approvalEventPayloadSchema = z.object({
 
 export type ApprovalEventPayload = z.infer<typeof approvalEventPayloadSchema>;
 
+export const confirmationEventPayloadSchema = z.object({
+  confirmedBy: z.string().trim().min(1).max(200),
+  inputRequestId: z.string().trim().min(1).max(200),
+  choice: z.enum(["accepted", "declined"]),
+}).strict();
+
+export type ConfirmationEventPayload = z.infer<typeof confirmationEventPayloadSchema>;
+
 export const reportCursorSchema = z.object({
   orderDate: z.iso.date(),
   orderId: z.number().int().min(0),
@@ -73,12 +166,19 @@ export const salesReportWorkflowParamsSchema = z.object({
   }).strict(),
   reportId: z.uuid(),
   year: z.number().int().min(2000).max(2100),
-}).strict();
+  periodStart: z.iso.date().optional(),
+  periodEnd: z.iso.date().optional(),
+}).strict().refine((value) => !value.periodStart || !value.periodEnd || value.periodEnd > value.periodStart, {
+  message: "The report period end must be later than its start.",
+  path: ["periodEnd"],
+});
 
 export type SalesReportWorkflowParams = {
   readonly tenant: TenantEnvelope;
   readonly reportId: string;
   readonly year: number;
+  readonly periodStart?: string;
+  readonly periodEnd?: string;
 };
 
 export const monthlyTotalSchema = z.object({
@@ -131,14 +231,34 @@ export const reportSummarySchema = z.object({
 }).strict();
 export type SalesReportSummary = z.infer<typeof reportSummarySchema>;
 
+export const reportProgressSchema = z.object({
+  pagesRead: z.number().int(),
+  ordersRead: z.number().int(),
+}).strict();
+
+export const reportConfirmationSchema = z.object({
+  required: z.boolean(),
+  inputRequestId: z.string().nullable(),
+  expiresAt: z.string().nullable(),
+  choice: z.enum(["accepted", "declined"]).nullable(),
+  estimatedOrderCount: z.number().int().nullable(),
+}).strict();
+
 export const reportStatusViewSchema = z.object({
   runId: z.uuid(),
   status: z.enum(reportStatuses),
   workflowStatus: z.string(),
   currentStep: z.string(),
   year: z.number().int(),
+  periodStart: z.string(),
+  periodEnd: z.string(),
+  monthCount: z.number().int(),
+  progress: reportProgressSchema,
+  confirmation: reportConfirmationSchema,
   summary: reportSummarySchema.nullable(),
   refusalReason: z.string().nullable(),
+  cancelReason: z.string().nullable(),
+  cancelledAt: z.string().nullable(),
   error: z.object({
     step: z.string(),
     reason: z.string(),
@@ -163,14 +283,28 @@ export type ReportRecord = {
   reportId: string;
   requestedBy: string;
   year: number;
+  periodStart: string;
+  periodEnd: string;
+  monthCount: number;
   status: ReportStatus;
   currentStep: string;
+  confirmationRequired: boolean;
+  inputRequestId: string | null;
+  inputRequestExpiresAt: string | null;
+  confirmationChoice: "accepted" | "declined" | null;
+  confirmationAnsweredBy: string | null;
+  confirmationAnsweredAt: string | null;
+  estimatedOrderCount: number | null;
+  pagesRead: number;
+  ordersRead: number;
   summary: SalesReportSummary | null;
   monthlyTotals: MonthlyTotal[];
   productTotals: ProductTotal[];
   customerTotals: CustomerTotal[];
   refusalReason: string | null;
   failureReason: string | null;
+  cancelReason: string | null;
+  cancelledAt: string | null;
   approvedBy: string | null;
   approvedAt: string | null;
   publishedAt: string | null;
@@ -182,14 +316,27 @@ type ReportRow = {
   report_id: string;
   requested_by: string;
   year: number | string;
+  period_start: string;
+  period_end: string;
   status: string;
   current_step: string;
+  confirmation_required: boolean;
+  input_request_id: string | null;
+  input_request_expires_at: Date | string | null;
+  confirmation_choice: string | null;
+  confirmation_answered_by: string | null;
+  confirmation_answered_at: Date | string | null;
+  estimated_order_count: number | string | null;
+  pages_read: number | string;
+  orders_read: number | string;
   summary: unknown;
   monthly_totals: unknown;
   product_totals: unknown;
   customer_totals: unknown;
   refusal_reason: string | null;
   failure_reason: string | null;
+  cancel_reason: string | null;
+  cancelled_at: Date | string | null;
   approved_by: string | null;
   approved_at: Date | string | null;
   published_at: Date | string | null;
@@ -197,9 +344,14 @@ type ReportRow = {
   updated_at: Date | string;
 };
 
-const REPORT_COLUMNS = `report_id::text, requested_by, year, status, current_step, summary,
-  monthly_totals, product_totals, customer_totals, refusal_reason, failure_reason,
-  approved_by, approved_at, published_at, created_at, updated_at`;
+const REPORT_COLUMNS = `report_id::text, requested_by, year,
+  period_start::text AS period_start, period_end::text AS period_end,
+  status, current_step, confirmation_required, input_request_id,
+  input_request_expires_at, confirmation_choice, confirmation_answered_by,
+  confirmation_answered_at, estimated_order_count, pages_read, orders_read,
+  summary, monthly_totals, product_totals, customer_totals, refusal_reason,
+  failure_reason, cancel_reason, cancelled_at, approved_by, approved_at,
+  published_at, created_at, updated_at`;
 
 function isReportStatus(value: string): value is ReportStatus {
   return (reportStatuses as readonly string[]).includes(value);
@@ -207,6 +359,14 @@ function isReportStatus(value: string): value is ReportStatus {
 
 function isoTimestamp(value: Date | string): string {
   return new Date(value instanceof Date ? value.getTime() : value).toISOString();
+}
+
+function nullableTimestamp(value: Date | string | null): string | null {
+  return value === null ? null : isoTimestamp(value);
+}
+
+function parseConfirmationChoice(value: string | null): "accepted" | "declined" | null {
+  return value === "accepted" || value === "declined" ? value : null;
 }
 
 function parseJsonValue(value: unknown): unknown {
@@ -233,33 +393,65 @@ function parseReportRow(row: ReportRow): ReportRecord {
     reportId: String(row.report_id),
     requestedBy: row.requested_by,
     year: Number(row.year),
+    periodStart: row.period_start,
+    periodEnd: row.period_end,
+    monthCount: monthCountBetween(row.period_start, row.period_end),
     status: row.status,
     currentStep: row.current_step,
+    confirmationRequired: row.confirmation_required,
+    inputRequestId: row.input_request_id,
+    inputRequestExpiresAt: nullableTimestamp(row.input_request_expires_at),
+    confirmationChoice: parseConfirmationChoice(row.confirmation_choice),
+    confirmationAnsweredBy: row.confirmation_answered_by,
+    confirmationAnsweredAt: nullableTimestamp(row.confirmation_answered_at),
+    estimatedOrderCount: row.estimated_order_count === null ? null : Number(row.estimated_order_count),
+    pagesRead: Number(row.pages_read),
+    ordersRead: Number(row.orders_read),
     summary: parsedSummary.success ? parsedSummary.data : null,
     monthlyTotals: monthlyTotalSchema.array().parse(parseJsonValue(row.monthly_totals) ?? []),
     productTotals: productTotalSchema.array().parse(parseJsonValue(row.product_totals) ?? []),
     customerTotals: customerTotalSchema.array().parse(parseJsonValue(row.customer_totals) ?? []),
     refusalReason: row.refusal_reason,
     failureReason: row.failure_reason,
+    cancelReason: row.cancel_reason,
+    cancelledAt: nullableTimestamp(row.cancelled_at),
     approvedBy: row.approved_by,
-    approvedAt: row.approved_at === null ? null : isoTimestamp(row.approved_at),
-    publishedAt: row.published_at === null ? null : isoTimestamp(row.published_at),
+    approvedAt: nullableTimestamp(row.approved_at),
+    publishedAt: nullableTimestamp(row.published_at),
     createdAt: isoTimestamp(row.created_at),
     updatedAt: isoTimestamp(row.updated_at),
   };
 }
 
+export type CreateReportResult = {
+  createdAt: string;
+  updatedAt: string;
+};
+
 export async function createReportRecord(
   client: Client,
   orgId: string,
-  input: { reportId: string; requestedBy: string; year: number },
-): Promise<void> {
-  await client.query(
+  input: {
+    reportId: string;
+    requestedBy: string;
+    year: number;
+    periodStart: string;
+    periodEnd: string;
+  },
+): Promise<CreateReportResult> {
+  const result = await client.query<{ created_at: Date | string; updated_at: Date | string }>(
     `INSERT INTO public.sales_reports
-       (org_id, report_id, requested_by, year, status, current_step)
-     VALUES ($1, $2::uuid, $3, $4, 'queued', 'queued')`,
-    [orgId, input.reportId, input.requestedBy, input.year],
+       (org_id, report_id, requested_by, year, period_start, period_end, status, current_step)
+     VALUES ($1, $2::uuid, $3, $4, $5::date, $6::date, 'queued', 'queued')
+     RETURNING created_at, updated_at`,
+    [orgId, input.reportId, input.requestedBy, input.year, input.periodStart, input.periodEnd],
   );
+  const row = result.rows[0];
+  const now = new Date().toISOString();
+  return {
+    createdAt: row ? isoTimestamp(row.created_at) : now,
+    updatedAt: row ? isoTimestamp(row.updated_at) : now,
+  };
 }
 
 export async function getReportRecord(
@@ -280,7 +472,7 @@ export async function getReportRecord(
 }
 
 export type PrepareReportResult =
-  | { outcome: "ready"; year: number; fromDate: string; toDate: string }
+  | { outcome: "ready"; year: number; fromDate: string; toDate: string; monthCount: number }
   | { outcome: "finished"; status: ReportStatus; summary: SalesReportSummary | null; refusalReason: string | null }
   | { outcome: "missing" };
 
@@ -298,7 +490,7 @@ export async function prepareReport(
       outcome: "finished",
       status: record.status,
       summary: record.summary,
-      refusalReason: record.refusalReason,
+      refusalReason: record.refusalReason ?? record.cancelReason ?? record.failureReason,
     };
   }
 
@@ -309,15 +501,17 @@ export async function prepareReport(
   await client.query(
     `UPDATE public.sales_reports
         SET status = 'running', current_step = 'reading orders',
-            failure_reason = NULL, refusal_reason = NULL, updated_at = now()
+            failure_reason = NULL, refusal_reason = NULL,
+            pages_read = 0, orders_read = 0, updated_at = now()
       WHERE org_id = $1 AND report_id = $2::uuid AND status IN ('queued', 'running')`,
     [orgId, reportId],
   );
   return {
     outcome: "ready",
     year: record.year,
-    fromDate: `${record.year}-01-01`,
-    toDate: `${record.year + 1}-01-01`,
+    fromDate: record.periodStart,
+    toDate: record.periodEnd,
+    monthCount: record.monthCount,
   };
 }
 
@@ -332,7 +526,7 @@ export async function markReportFailed(
     `UPDATE public.sales_reports
         SET status = 'failed', current_step = $3, failure_reason = $4, updated_at = now()
       WHERE org_id = $1 AND report_id = $2::uuid
-        AND status IN ('queued', 'running', 'awaiting_approval')
+        AND status IN ('queued', 'running', 'awaiting_confirmation', 'awaiting_approval')
       RETURNING report_id::text`,
     [orgId, reportId, failedStep.slice(0, 200), normalizeReason(reason)],
   );
@@ -355,7 +549,12 @@ export async function refuseReport(
   if (record.status === "refused") {
     return { status: "refused", reason: record.refusalReason };
   }
-  if (record.status !== "queued" && record.status !== "running" && record.status !== "awaiting_approval") {
+  if (
+    record.status !== "queued" &&
+    record.status !== "running" &&
+    record.status !== "awaiting_confirmation" &&
+    record.status !== "awaiting_approval"
+  ) {
     return { status: record.status, reason: record.refusalReason ?? record.failureReason };
   }
   const reason = normalizeReason(refusalReason);
@@ -364,7 +563,7 @@ export async function refuseReport(
         SET status = 'refused', current_step = 'refused',
             refusal_reason = $3, updated_at = now()
       WHERE org_id = $1 AND report_id = $2::uuid
-        AND status IN ('queued', 'running', 'awaiting_approval')`,
+        AND status IN ('queued', 'running', 'awaiting_confirmation', 'awaiting_approval')`,
     [orgId, reportId, reason],
   );
   return { status: "refused", reason };
@@ -386,16 +585,17 @@ export async function expireReport(
   if (record.status === "expired") {
     return { status: "expired", reason: record.refusalReason };
   }
-  if (record.status !== "awaiting_approval") {
+  if (record.status !== "awaiting_approval" && record.status !== "awaiting_confirmation") {
     return { status: record.status, reason: record.refusalReason ?? record.failureReason };
   }
   const reason = normalizeReason(reasonText);
+  const step = record.status === "awaiting_confirmation" ? "confirmation window expired" : "approval window expired";
   await client.query(
     `UPDATE public.sales_reports
-        SET status = 'expired', current_step = 'approval window expired',
+        SET status = 'expired', current_step = $4,
             refusal_reason = $3, updated_at = now()
-      WHERE org_id = $1 AND report_id = $2::uuid AND status = 'awaiting_approval'`,
-    [orgId, reportId, reason],
+      WHERE org_id = $1 AND report_id = $2::uuid AND status IN ('awaiting_approval', 'awaiting_confirmation')`,
+    [orgId, reportId, reason, step],
   );
   return { status: "expired", reason };
 }
@@ -475,11 +675,18 @@ type OrderLineRow = {
   unit_price: string;
 };
 
-/** Read one keyset page of the year's orders into temporary report staging rows. */
+/** Read one keyset page of the report period's orders into temporary report staging rows. */
 export async function readOrdersPage(
   client: Client,
   orgId: string,
-  input: { reportId: string; year: number; pageNumber: number; cursor?: ReportCursor },
+  input: {
+    reportId: string;
+    year: number;
+    pageNumber: number;
+    cursor?: ReportCursor;
+    fromDate?: string;
+    toDate?: string;
+  },
 ): Promise<OrderPageResult> {
   if (!Number.isInteger(input.year) || input.year < 2000 || input.year > 2100) {
     throw new RangeError("The report year must be between 2000 and 2100.");
@@ -487,8 +694,8 @@ export async function readOrdersPage(
   if (!Number.isInteger(input.pageNumber) || input.pageNumber < 1 || input.pageNumber > MAX_REPORT_PAGES) {
     throw new RangeError("The report page number is outside the supported range.");
   }
-  const fromDate = `${input.year}-01-01`;
-  const toDate = `${input.year + 1}-01-01`;
+  const fromDate = input.fromDate ?? `${input.year}-01-01`;
+  const toDate = input.toDate ?? `${input.year + 1}-01-01`;
   const values: unknown[] = [orgId, fromDate, toDate];
   let cursorClause = "";
   if (input.cursor) {
@@ -567,9 +774,9 @@ export async function readOrdersPage(
 
   await client.query(
     `UPDATE public.sales_reports
-        SET current_step = $3, updated_at = now()
+        SET current_step = $3, pages_read = $4, orders_read = orders_read + $5, updated_at = now()
       WHERE org_id = $1 AND report_id = $2::uuid AND status = 'running'`,
-    [orgId, input.reportId, `reading orders page ${input.pageNumber}`],
+    [orgId, input.reportId, `reading orders page ${input.pageNumber}`, input.pageNumber, pageOrders.length],
   );
 
   return {
@@ -815,7 +1022,7 @@ export const defaultReportToolDeps: ReportToolDeps = {
 };
 
 export type StartReportOutcome =
-  | { ok: true; runId: string; status: "queued"; year: number }
+  | { ok: true; runId: string; status: "queued"; year: number; periodStart: string; periodEnd: string; monthCount: number }
   | { ok: false; message: string };
 
 /** Create the report row, then start its Workflow instance under the same ID. */
@@ -826,19 +1033,28 @@ export async function startReportForTenant(
   deps: ReportToolDeps = defaultReportToolDeps,
 ): Promise<StartReportOutcome> {
   const parsedYear = startSalesReportInputSchema.parse({ year });
+  const period = resolveReportPeriod({ year: parsedYear.year });
   const reportId = crypto.randomUUID();
   const envelope = createTenantEnvelope(tenant, crypto.randomUUID());
   await deps.withDatabase(tenant, bindings, (client) =>
     createReportRecord(client, tenant.orgId, {
       reportId,
       requestedBy: tenant.userId,
-      year: parsedYear.year,
+      year: period.year,
+      periodStart: period.periodStart,
+      periodEnd: period.periodEnd,
     }));
 
   try {
     await bindings.SALES_REPORT_WORKFLOW.create({
       id: reportId,
-      params: { tenant: envelope, reportId, year: parsedYear.year },
+      params: {
+        tenant: envelope,
+        reportId,
+        year: period.year,
+        periodStart: period.periodStart,
+        periodEnd: period.periodEnd,
+      },
     });
   } catch (error) {
     console.error("Sales report workflow could not be started.", error);
@@ -853,7 +1069,15 @@ export async function startReportForTenant(
     return { ok: false, message: "The sales report could not be started. Try again shortly." };
   }
 
-  return { ok: true, runId: reportId, status: "queued", year: parsedYear.year };
+  return {
+    ok: true,
+    runId: reportId,
+    status: "queued",
+    year: period.year,
+    periodStart: period.periodStart,
+    periodEnd: period.periodEnd,
+    monthCount: period.monthCount,
+  };
 }
 
 export type ApproveReportOutcome =
@@ -867,10 +1091,12 @@ export type ApproveReportOutcome =
 const notAwaitingMessages: Record<Exclude<ReportStatus, "awaiting_approval">, string> = {
   queued: "is still queued and is not ready for approval",
   running: "is still running and is not ready for approval",
+  awaiting_confirmation: "is waiting for confirmation and is not ready for manager approval",
   published: "is already published",
   refused: "was refused and cannot be approved",
   expired: "expired and cannot be approved",
   failed: "failed and cannot be approved",
+  cancelled: "was cancelled and cannot be approved",
 };
 
 export async function approveReportForTenant(
@@ -937,7 +1163,7 @@ export function buildReportStatusView(record: ReportRecord, workflowStatus: stri
       reason: "The report workflow stopped before finishing.",
       nextAction: REPORT_FAILURE_NEXT_ACTION,
     };
-  } else if (workflowStatus === "terminated") {
+  } else if (workflowStatus === "terminated" && record.status !== "cancelled") {
     error = {
       step: record.currentStep,
       reason: "The report workflow was stopped before it finished.",
@@ -950,8 +1176,21 @@ export function buildReportStatusView(record: ReportRecord, workflowStatus: stri
     workflowStatus,
     currentStep: record.currentStep,
     year: record.year,
+    periodStart: record.periodStart,
+    periodEnd: record.periodEnd,
+    monthCount: record.monthCount,
+    progress: { pagesRead: record.pagesRead, ordersRead: record.ordersRead },
+    confirmation: {
+      required: record.confirmationRequired,
+      inputRequestId: record.inputRequestId,
+      expiresAt: record.inputRequestExpiresAt,
+      choice: record.confirmationChoice,
+      estimatedOrderCount: record.estimatedOrderCount,
+    },
     summary: record.summary,
     refusalReason: record.refusalReason,
+    cancelReason: record.cancelReason,
+    cancelledAt: record.cancelledAt,
     error,
     createdAt: record.createdAt,
     updatedAt: record.updatedAt,
@@ -984,9 +1223,19 @@ export async function getReportStatusForTenant(
 }
 
 export function formatReportStatusText(view: ReportStatusView): string {
+  const period = view.monthCount === 12 && view.periodStart.endsWith("-01-01")
+    ? `${view.year}`
+    : `${view.periodStart} to ${view.periodEnd} (${view.monthCount} months)`;
   const lines = [
-    `Sales report ${view.runId} for ${view.year}: ${view.status} (current step: ${view.currentStep}; workflow: ${view.workflowStatus}).`,
+    `Sales report ${view.runId} for ${period}: ${view.status} (current step: ${view.currentStep}; workflow: ${view.workflowStatus}).`,
   ];
+  if (view.progress.pagesRead > 0 || view.progress.ordersRead > 0) {
+    lines.push(`Progress: ${view.progress.pagesRead} page(s) read, ${view.progress.ordersRead} order(s) read.`);
+  }
+  if (view.status === "awaiting_confirmation") {
+    const estimate = view.confirmation.estimatedOrderCount === null ? "" : ` Estimated orders: ${view.confirmation.estimatedOrderCount}.`;
+    lines.push(`The report is waiting for confirmation before reading orders.${estimate}`);
+  }
   if (view.status === "awaiting_approval") {
     lines.push("The report is waiting for a company admin to approve it with approve_report.");
   }
@@ -999,6 +1248,7 @@ export function formatReportStatusText(view: ReportStatusView): string {
       + `top customer: ${summary.topCustomer ? `${summary.topCustomer.name} (${summary.topCustomer.revenue})` : "none"}.`,
     );
   }
+  if (view.cancelReason) lines.push(`Cancelled: ${view.cancelReason}`);
   if (view.refusalReason) lines.push(`Reason: ${view.refusalReason}`);
   if (view.error) {
     lines.push(`Error at ${view.error.step}: ${view.error.reason} Next action: ${view.error.nextAction}`);
@@ -1014,4 +1264,173 @@ export function formatReportStatusText(view: ReportStatusView): string {
 
 export function isTerminalReportStatus(status: ReportStatus): boolean {
   return terminalStatuses.has(status);
+}
+
+export type ReportTaskStatus = "working" | "input_required" | "completed" | "failed" | "cancelled";
+
+export function mapReportToTaskStatus(record: ReportRecord, workflowStatus: string): { status: ReportTaskStatus; message: string } {
+  if (record.status === "cancelled") return { status: "cancelled", message: record.cancelReason ?? "The report was cancelled." };
+  if (record.status === "failed") return { status: "failed", message: record.failureReason ?? "The report could not be completed." };
+  if (record.status === "awaiting_confirmation") {
+    return { status: "input_required", message: "Confirmation is needed before reading orders." };
+  }
+  if (record.status === "published" || record.status === "refused" || record.status === "expired") {
+    return { status: "completed", message: record.refusalReason ?? "The report is complete." };
+  }
+  if (workflowStatus === "errored" || workflowStatus === "terminated") {
+    return { status: "failed", message: "The report workflow stopped before finishing." };
+  }
+  return { status: "working", message: `Current step: ${record.currentStep}.` };
+}
+
+export type StartGeneratedReportOutcome =
+  | { ok: true; runId: string; status: "queued"; year: number; periodStart: string; periodEnd: string; monthCount: number }
+  | { ok: false; message: string };
+
+/** Create a task-backed report row, then start its Workflow instance under the same ID. */
+export async function startGeneratedReportForTenant(
+  tenant: TenantContext,
+  input: GenerateSalesReportInput,
+  bindings: ReportBindings,
+  deps: ReportToolDeps = defaultReportToolDeps,
+): Promise<StartGeneratedReportOutcome> {
+  const parsed = generateSalesReportInputSchema.parse(input);
+  const period = resolveReportPeriod(parsed);
+  const reportId = crypto.randomUUID();
+  const envelope = createTenantEnvelope(tenant, crypto.randomUUID());
+  await deps.withDatabase(tenant, bindings, (client) =>
+    createReportRecord(client, tenant.orgId, {
+      reportId,
+      requestedBy: tenant.userId,
+      year: period.year,
+      periodStart: period.periodStart,
+      periodEnd: period.periodEnd,
+    }));
+
+  try {
+    await bindings.SALES_REPORT_WORKFLOW.create({
+      id: reportId,
+      params: {
+        tenant: envelope,
+        reportId,
+        year: period.year,
+        periodStart: period.periodStart,
+        periodEnd: period.periodEnd,
+      },
+    });
+  } catch (error) {
+    console.error("Sales report workflow could not be started.", error);
+    await deps.withDatabase(tenant, bindings, (client) =>
+      markReportFailed(
+        client,
+        tenant.orgId,
+        reportId,
+        "generate_sales_report",
+        "The report could not be queued. Start a new sales report.",
+      )).catch(() => undefined);
+    return { ok: false, message: "The sales report could not be started. Try again shortly." };
+  }
+
+  return {
+    ok: true,
+    runId: reportId,
+    status: "queued",
+    year: period.year,
+    periodStart: period.periodStart,
+    periodEnd: period.periodEnd,
+    monthCount: period.monthCount,
+  };
+}
+
+export async function cancelReportForTenant(
+  tenant: TenantContext,
+  runId: string,
+  bindings: ReportBindings,
+  deps: ReportToolDeps = defaultReportToolDeps,
+  reason = "Cancelled by the user.",
+): Promise<{ ok: true; runId: string; status: "cancelled" } | { ok: false; message: string; notFound?: boolean; terminalStatus?: ReportStatus }> {
+  const role = await deps.lookupRole(bindings.AUTH_DB, tenant.userId, tenant.orgId);
+  if (role === null) return { ok: false, message: `Report ${runId} was not found for this company.`, notFound: true };
+  const record = await deps.withDatabase(tenant, bindings, (client) => getReportRecord(client, tenant.orgId, runId));
+  if (!record) return { ok: false, message: `Report ${runId} was not found for this company.`, notFound: true };
+  const isOwner = record.requestedBy === tenant.userId;
+  const isAdmin = role === "admin";
+  if (!isOwner && !isAdmin) return { ok: false, message: `Report ${runId} was not found for this company.`, notFound: true };
+  if (terminalStatuses.has(record.status)) {
+    return { ok: false, message: `Report ${runId} is already ${record.status}.`, terminalStatus: record.status };
+  }
+
+  try {
+    const instance = await bindings.SALES_REPORT_WORKFLOW.get(runId);
+    const maybeTerminate = (instance as unknown as { terminate?: () => Promise<void> }).terminate;
+    if (typeof maybeTerminate === "function") await maybeTerminate.call(instance);
+  } catch (error) {
+    console.error("Sales report workflow could not be terminated.", error);
+  }
+
+  await deps.withDatabase(tenant, bindings, async (client) => {
+    await client.query(
+      `UPDATE public.sales_reports
+          SET status = 'cancelled', current_step = 'cancelled',
+              cancel_reason = $3, cancelled_at = now(), updated_at = now()
+        WHERE org_id = $1 AND report_id = $2::uuid
+          AND status NOT IN ('published','refused','expired','failed','cancelled')`,
+      [tenant.orgId, runId, normalizeReason(reason)],
+    );
+  });
+  return { ok: true, runId, status: "cancelled" };
+}
+
+export async function requestReportConfirmation(
+  client: Client,
+  orgId: string,
+  reportId: string,
+  input: { inputRequestId: string; expiresAt: string; estimatedOrderCount: number | null },
+): Promise<void> {
+  await client.query(
+    `UPDATE public.sales_reports
+        SET status = 'awaiting_confirmation', current_step = 'waiting for confirmation',
+            confirmation_required = true, input_request_id = $3,
+            input_request_expires_at = $4::timestamptz, estimated_order_count = $5,
+            updated_at = now()
+      WHERE org_id = $1 AND report_id = $2::uuid AND status IN ('queued','running')`,
+    [orgId, reportId, input.inputRequestId, input.expiresAt, input.estimatedOrderCount],
+  );
+}
+
+export async function recordReportConfirmationAnswer(
+  client: Client,
+  orgId: string,
+  reportId: string,
+  input: { choice: "accepted" | "declined"; answeredBy: string; inputRequestId: string },
+): Promise<boolean> {
+  const result = await client.query(
+    `UPDATE public.sales_reports
+        SET confirmation_choice = $3, confirmation_answered_by = $4,
+            confirmation_answered_at = now(), current_step = 'confirmation received', updated_at = now()
+      WHERE org_id = $1 AND report_id = $2::uuid
+        AND status = 'awaiting_confirmation'
+        AND input_request_id = $5
+      RETURNING report_id::text`,
+    [orgId, reportId, input.choice, input.answeredBy, input.inputRequestId],
+  );
+  return (result.rowCount ?? result.rows.length) > 0;
+}
+
+export async function markReportCancelled(
+  client: Client,
+  orgId: string,
+  reportId: string,
+  reason: string,
+): Promise<boolean> {
+  const result = await client.query(
+    `UPDATE public.sales_reports
+        SET status = 'cancelled', current_step = 'cancelled',
+            cancel_reason = $3, cancelled_at = now(), updated_at = now()
+      WHERE org_id = $1 AND report_id = $2::uuid
+        AND status NOT IN ('published','refused','expired','failed','cancelled')
+      RETURNING report_id::text`,
+    [orgId, reportId, normalizeReason(reason)],
+  );
+  return (result.rowCount ?? result.rows.length) > 0;
 }
