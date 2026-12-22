@@ -9,6 +9,7 @@ import { addToDraftInputSchema } from "./user-state";
 import { bulkImportOrdersInputSchema, getImportStatusInputSchema } from "./imports";
 import {
   approveReportInputSchema,
+  generateSalesReportInputSchema,
   getReportStatusInputSchema,
   startSalesReportInputSchema,
 } from "./reports";
@@ -77,6 +78,7 @@ export const toolInputSchemas = {
   bulk_import_orders: bulkImportOrdersInputSchema,
   get_import_status: getImportStatusInputSchema,
   start_sales_report: startSalesReportInputSchema,
+  generate_sales_report: generateSalesReportInputSchema,
   get_report_status: getReportStatusInputSchema,
   approve_report: approveReportInputSchema,
 };

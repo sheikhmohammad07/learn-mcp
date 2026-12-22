@@ -49,9 +49,11 @@ import {
   formatReportStatusText,
   getReportStatusForTenant,
   reportStatusViewSchema,
+  startGeneratedReportForTenant,
   startReportForTenant,
   startSalesReportOutputSchema,
 } from "./reports";
+import { registerTaskHandlers } from "./tasks";
 import { widgetHtml } from "../.generated/widget-html";
 
 // The Worker's configured entrypoint must export the class the USER_STATE binding names.
@@ -270,6 +272,10 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
     { capabilities: {} },
   );
   createSkillsExtension(tenant, playbookLoader).attach(server);
+  registerTaskHandlers(server, tenant, env as unknown as import("./reports").ReportBindings);
+
+  // Bindings helper type for tools below.
+  const reportBindings = env as unknown as import("./reports").ReportBindings;
 
   registerAppResource(server, "Orders table", widgetUris.ordersTable, {
     description: "Interactive, paginated table for inspecting existing orders and their dates, customers, item counts, and totals. Used by list_orders; this screen is for order history, not sales trends or creating orders.",
@@ -813,7 +819,7 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
       try {
         const limited = await enforceWriteRateLimit(tenant);
         if (limited) return limited;
-        const result = await startReportForTenant(tenant, year, env);
+        const result = await startReportForTenant(tenant, year, reportBindings);
         if (!result.ok) return errorResult(result.message);
         return {
           content: [{
@@ -830,6 +836,35 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
   );
 
   server.registerTool(
+    "generate_sales_report",
+    {
+      title: "Generate a sales report (task)",
+      description: "Start a durable sales report as a tracked task and return a task handle right away. The Workflow reads orders, computes totals, may ask for confirmation on large ranges, and waits for manager approval before publishing. Use tasks/get (or get_report_status) to follow progress; clients without Tasks support should use start_sales_report.",
+      inputSchema: toolInputSchemas.generate_sales_report,
+      outputSchema: startSalesReportOutputSchema,
+      annotations: { title: "Generate a sales report", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    },
+    async (input) => {
+      try {
+        const limited = await enforceWriteRateLimit(tenant);
+        if (limited) return limited;
+        const result = await startGeneratedReportForTenant(tenant, input, reportBindings);
+        if (!result.ok) return errorResult(result.message);
+        return {
+          content: [{
+            type: "text" as const,
+            text: `Queued sales report task ${result.runId} for ${result.periodStart} to ${result.periodEnd}. Use tasks/get with taskId ${result.runId} to follow progress.`,
+          }],
+          structuredContent: result,
+        };
+      } catch (error) {
+        console.error("Sales report task could not be started.", error);
+        return errorResult("The sales report could not be started. Check the database connection and try again.");
+      }
+    },
+  );
+
+  server.registerTool(
     "get_report_status",
     {
       title: "Get sales report status",
@@ -840,7 +875,7 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
     },
     async ({ runId }) => {
       try {
-        const status = await getReportStatusForTenant(tenant, runId, env);
+        const status = await getReportStatusForTenant(tenant, runId, reportBindings);
         if (!status) {
           return errorResult(`Report ${runId} was not found for this company.`);
         }
@@ -868,7 +903,7 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
       try {
         const limited = await enforceWriteRateLimit(tenant);
         if (limited) return limited;
-        const result = await approveReportForTenant(tenant, runId, env);
+        const result = await approveReportForTenant(tenant, runId, reportBindings);
         if (!result.ok) return errorResult(result.message);
         return {
           content: [{ type: "text" as const, text: result.message }],
