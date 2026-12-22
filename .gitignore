@@ -34,6 +34,7 @@ hyperdrive-enterprise.json
 /step-11-durable-objects/.generated/
 /step-12-queues/.generated/
 /step-13-cloudflare-workflows/.generated/
+/step-14-tasks/.generated/
 
 # Python caches from the bootcamp skills
 __pycache__/
