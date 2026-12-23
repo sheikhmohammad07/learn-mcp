@@ -1,0 +1,295 @@
+import { DurableObject, env } from "cloudflare:workers";
+import { z } from "zod";
+import { orderItemsSchema, postgresBigintId } from "./sales";
+import { tenantObjectName, type TenantContext } from "./tenant";
+
+/** How many write-tool calls one user may make in a rolling minute. */
+export const WRITE_LIMIT_PER_MINUTE = 20;
+export const WRITE_WINDOW_MS = 60_000;
+/** A draft left untouched for a day is cleared by the object's alarm. */
+export const DRAFT_TTL_MS = 24 * 60 * 60 * 1000;
+/** A submit claim older than this is treated as abandoned, for example after a crash. */
+export const SUBMIT_CLAIM_MS = 2 * 60 * 1000;
+
+const draftStorageKey = "draft";
+const writeTimestampsStorageKey = "writeTimestamps";
+
+export const addToDraftInputSchema = z.object({
+  customerId: postgresBigintId.describe("The signed-in company's customer ID for the draft order"),
+  orderDate: z.iso.date().optional().describe("Order date in YYYY-MM-DD format; defaults to today when submitted"),
+  items: orderItemsSchema,
+}).strict();
+
+export type AddToDraftInput = z.infer<typeof addToDraftInputSchema>;
+
+export const draftViewSchema = z.object({
+  customerId: z.string(),
+  orderDate: z.iso.date().optional(),
+  items: z.array(z.object({
+    productId: z.string(),
+    quantity: z.number().int(),
+  })),
+  updatedAt: z.iso.datetime(),
+});
+
+export type DraftView = z.infer<typeof draftViewSchema>;
+
+type StoredDraft = {
+  customerId: string;
+  orderDate?: string;
+  items: Array<{ productId: string; quantity: number }>;
+  updatedAt: number;
+  /** Present only while a submit is in progress. */
+  submittingSince?: number;
+  submitClaimId?: string;
+};
+
+export type ConsumeWriteResult =
+  | { allowed: true }
+  | { allowed: false; retryAfterSeconds: number };
+
+export type AddToDraftResult =
+  | { ok: true; draft: DraftView }
+  | { ok: false; message: string };
+
+export type ClearDraftResult =
+  | { ok: true; cleared: boolean }
+  | { ok: false; message: string };
+
+export type BeginSubmitResult =
+  | { ok: true; draft: DraftView; claimId: string }
+  | { ok: false; reason: "empty" | "in_progress" };
+
+function draftView(draft: StoredDraft): DraftView {
+  return {
+    customerId: draft.customerId,
+    ...(draft.orderDate !== undefined ? { orderDate: draft.orderDate } : {}),
+    items: draft.items.map((item) => ({ productId: item.productId, quantity: item.quantity })),
+    updatedAt: new Date(draft.updatedAt).toISOString(),
+  };
+}
+
+function claimIsActive(draft: StoredDraft, now: number): boolean {
+  return draft.submitClaimId !== undefined
+    && draft.submittingSince !== undefined
+    && now < draft.submittingSince + SUBMIT_CLAIM_MS;
+}
+
+/**
+ * One object per signed-in user in one company. It holds the user's draft order
+ * and the exact write-tool counter for the rate limit.
+ *
+ * Every method here touches only this object's storage. Because the platform
+ * delivers one event at a time to a single object and holds incoming events
+ * while storage work is pending, each read-modify-write below is atomic even
+ * for genuinely simultaneous calls. Do not await Neon or other network I/O
+ * inside these methods; keep database work in the Worker's tool handlers.
+ */
+export class UserState extends DurableObject<Env> {
+  /**
+   * Record a write-tool call and allow it if fewer than 20 were recorded in the
+   * last rolling minute. `now` is for tests; MCP tool inputs never carry time.
+   */
+  async consumeWrite(now: number = Date.now()): Promise<ConsumeWriteResult> {
+    const cutoff = now - WRITE_WINDOW_MS;
+    const stored = (await this.ctx.storage.get<number[]>(writeTimestampsStorageKey)) ?? [];
+    const recent = stored.filter((timestamp) => timestamp > cutoff && timestamp <= now);
+    if (recent.length >= WRITE_LIMIT_PER_MINUTE) {
+      if (recent.length !== stored.length) {
+        await this.ctx.storage.put(writeTimestampsStorageKey, recent);
+      }
+      const oldest = Math.min(...recent);
+      return {
+        allowed: false,
+        retryAfterSeconds: Math.max(1, Math.ceil((oldest + WRITE_WINDOW_MS - now) / 1000)),
+      };
+    }
+    recent.push(now);
+    await this.ctx.storage.put(writeTimestampsStorageKey, recent);
+    return { allowed: true };
+  }
+
+  async getDraft(): Promise<DraftView | null> {
+    const draft = await this.ctx.storage.get<StoredDraft>(draftStorageKey);
+    return draft ? draftView(draft) : null;
+  }
+
+  async addDraftItems(input: AddToDraftInput, now: number = Date.now()): Promise<AddToDraftResult> {
+    const validated = addToDraftInputSchema.parse(input);
+    const existing = await this.ctx.storage.get<StoredDraft>(draftStorageKey);
+
+    if (existing && claimIsActive(existing, now)) {
+      return {
+        ok: false,
+        message: "An order is already being submitted from this draft. Wait for it to finish before changing the draft.",
+      };
+    }
+    if (existing && existing.customerId !== validated.customerId) {
+      return {
+        ok: false,
+        message: `This draft is for customer ${existing.customerId}. Clear the draft before starting an order for customer ${validated.customerId}.`,
+      };
+    }
+
+    const items = existing ? existing.items.map((item) => ({ ...item })) : [];
+    for (const item of validated.items) {
+      const current = items.find((line) => line.productId === item.productId);
+      if (!current) {
+        if (items.length >= 50) {
+          return { ok: false, message: "A draft can hold at most 50 distinct products." };
+        }
+        items.push({ productId: item.productId, quantity: item.quantity });
+        continue;
+      }
+      const quantity = current.quantity + item.quantity;
+      if (quantity > 10_000) {
+        return {
+          ok: false,
+          message: `Product ${item.productId} would have ${quantity} units in the draft; the limit is 10,000 per product.`,
+        };
+      }
+      current.quantity = quantity;
+    }
+
+    const orderDate = validated.orderDate ?? existing?.orderDate;
+    const draft: StoredDraft = {
+      customerId: validated.customerId,
+      ...(orderDate !== undefined ? { orderDate } : {}),
+      items,
+      updatedAt: now,
+    };
+    await this.ctx.storage.put(draftStorageKey, draft);
+    await this.ctx.storage.setAlarm(draft.updatedAt + DRAFT_TTL_MS);
+    return { ok: true, draft: draftView(draft) };
+  }
+
+  async clearDraft(now: number = Date.now()): Promise<ClearDraftResult> {
+    const existing = await this.ctx.storage.get<StoredDraft>(draftStorageKey);
+    if (existing && claimIsActive(existing, now)) {
+      return {
+        ok: false,
+        message: "An order is being submitted from this draft. Wait for it to finish before clearing the draft.",
+      };
+    }
+    await this.ctx.storage.delete(draftStorageKey);
+    await this.ctx.storage.deleteAlarm();
+    return { ok: true, cleared: existing !== undefined };
+  }
+
+  /**
+   * Claim the draft for one submit. A second simultaneous submit gets
+   * `in_progress`, and a claim older than SUBMIT_CLAIM_MS can be taken over.
+   */
+  async beginSubmit(now: number = Date.now()): Promise<BeginSubmitResult> {
+    const existing = await this.ctx.storage.get<StoredDraft>(draftStorageKey);
+    if (!existing) return { ok: false, reason: "empty" };
+    if (claimIsActive(existing, now)) return { ok: false, reason: "in_progress" };
+
+    const claimId = crypto.randomUUID();
+    const draft: StoredDraft = { ...existing, submittingSince: now, submitClaimId: claimId };
+    await this.ctx.storage.put(draftStorageKey, draft);
+    return { ok: true, draft: draftView(draft), claimId };
+  }
+
+  /** Clear the draft only when the submit that saved the order still owns the claim. */
+  async finishSubmit(claimId: string): Promise<{ cleared: boolean }> {
+    const existing = await this.ctx.storage.get<StoredDraft>(draftStorageKey);
+    if (!existing || existing.submitClaimId !== claimId) return { cleared: false };
+    await this.ctx.storage.delete(draftStorageKey);
+    await this.ctx.storage.deleteAlarm();
+    return { cleared: true };
+  }
+
+  /** Release a failed submit's claim without changing the draft or its expiry. */
+  async cancelSubmit(claimId: string): Promise<{ released: boolean }> {
+    const existing = await this.ctx.storage.get<StoredDraft>(draftStorageKey);
+    if (!existing || existing.submitClaimId !== claimId) return { released: false };
+    const draft: StoredDraft = {
+      customerId: existing.customerId,
+      ...(existing.orderDate !== undefined ? { orderDate: existing.orderDate } : {}),
+      items: existing.items,
+      updatedAt: existing.updatedAt,
+    };
+    await this.ctx.storage.put(draftStorageKey, draft);
+    return { released: true };
+  }
+
+  /** Delete a draft left untouched for 24 hours; reschedule if a later touch moved its expiry. */
+  async alarm(): Promise<void> {
+    const draft = await this.ctx.storage.get<StoredDraft>(draftStorageKey);
+    if (!draft) {
+      await this.ctx.storage.deleteAlarm();
+      return;
+    }
+    const expiresAt = draft.updatedAt + DRAFT_TTL_MS;
+    if (expiresAt > Date.now()) {
+      await this.ctx.storage.setAlarm(expiresAt);
+      return;
+    }
+    await this.ctx.storage.delete(draftStorageKey);
+    await this.ctx.storage.deleteAlarm();
+  }
+}
+
+/**
+ * The binding names this Worker as a string, so generated types leave its
+ * namespace untyped; this alias restores the RPC methods of UserState.
+ */
+export type UserStateStub = DurableObjectStub<UserState>;
+
+/**
+ * Get the signed-in user's object. The name comes only from the verified
+ * company and user IDs resolved from the token and live membership records,
+ * never from tool input, so one user cannot address another user's state.
+ */
+export function userStateStub(
+  tenant: Pick<TenantContext, "orgId" | "userId">,
+  bindings: Pick<Env, "USER_STATE"> = env,
+): UserStateStub {
+  return bindings.USER_STATE.getByName(tenantObjectName(tenant)) as UserStateStub;
+}
+
+export type WriteLimitResult =
+  | { allowed: true }
+  | { allowed: false; message: string };
+
+/** Check and count one write-tool call for this user in their object. */
+export async function checkWriteRateLimit(
+  tenant: Pick<TenantContext, "orgId" | "userId">,
+  bindings: Pick<Env, "USER_STATE"> = env,
+): Promise<WriteLimitResult> {
+  const result = await userStateStub(tenant, bindings).consumeWrite();
+  if (result.allowed) return { allowed: true };
+  const seconds = result.retryAfterSeconds;
+  return {
+    allowed: false,
+    message: `Rate limit reached: at most ${WRITE_LIMIT_PER_MINUTE} write calls per user per minute. Try again in ${seconds} second${seconds === 1 ? "" : "s"}.`,
+  };
+}
+
+export type DraftSubmission<T> =
+  | { status: "submitted"; order: T }
+  | { status: "empty" }
+  | { status: "in_progress" };
+
+/**
+ * Claim the draft, save the order, and clear the draft only after the save
+ * succeeds. If saving fails, release the claim and keep the draft so the user
+ * can correct it. `saveOrder` is supplied by the tool handler, which keeps all
+ * database access in the Worker and makes this flow testable without Neon.
+ */
+export async function submitDraft<T>(
+  stub: UserStateStub,
+  saveOrder: (draft: DraftView) => Promise<T>,
+): Promise<DraftSubmission<T>> {
+  const begun = await stub.beginSubmit();
+  if (!begun.ok) return { status: begun.reason };
+  try {
+    const order = await saveOrder(begun.draft);
+    await stub.finishSubmit(begun.claimId);
+    return { status: "submitted", order };
+  } catch (error) {
+    await stub.cancelSubmit(begun.claimId).catch(() => undefined);
+    throw error;
+  }
+}

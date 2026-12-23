@@ -1,0 +1,9 @@
+BETTER_AUTH_SECRET=replace-with-a-random-secret-of-at-least-32-characters
+BETTER_AUTH_URL=http://localhost:8787
+# Optional: HTTPS origins of company identity providers you trust, comma separated.
+# The server fetches an issuer URL an admin typed, so it only reads origins listed here.
+SSO_TRUSTED_IDP_ORIGINS=
+# Local-only Hyperdrive overrides: use Step 15 development branches and their
+# connector roles. Never put owner connection strings here.
+CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE=postgresql://stockroom_step_15_connector:password@step-15-dev-host/neondb?sslmode=require
+CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE_ENTERPRISE_STOCKROOM=postgresql://stockroom_step_15_connector:password@enterprise-step-15-dev-host/neondb?sslmode=require
