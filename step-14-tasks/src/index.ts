@@ -65,6 +65,7 @@ const widgetUris = {
   ordersTable: "ui://stockroom/orders-table.html",
   salesChart: "ui://stockroom/sales-chart.html",
   orderForm: "ui://stockroom/order-form.html",
+  taskStatus: "ui://stockroom/task-status.html",
 } as const;
 
 function errorResult(message: string) {
@@ -291,6 +292,11 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
     description: "Searchable customer and product picker for preparing a new order. Opening this screen does not write data; the user reviews the order and explicitly submits it.",
   }, async () => ({
     contents: [{ uri: widgetUris.orderForm, mimeType: RESOURCE_MIME_TYPE, text: widgetHtml["order-form"] }],
+  }));
+  registerAppResource(server, "Task status", widgetUris.taskStatus, {
+    description: "Live status view for a sales report task. Shows workflow progress, input-required confirmation, cancellation/errors, and the finished report summary.",
+  }, async () => ({
+    contents: [{ uri: widgetUris.taskStatus, mimeType: RESOURCE_MIME_TYPE, text: widgetHtml["task-status"] }],
   }));
 
   server.registerTool(
@@ -835,7 +841,7 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
     },
   );
 
-  server.registerTool(
+  registerAppTool(server,
     "generate_sales_report",
     {
       title: "Generate a sales report (task)",
@@ -843,6 +849,7 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
       inputSchema: toolInputSchemas.generate_sales_report,
       outputSchema: startSalesReportOutputSchema,
       annotations: { title: "Generate a sales report", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+      _meta: { ui: { resourceUri: widgetUris.taskStatus } },
     },
     async (input) => {
       try {
@@ -864,7 +871,7 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
     },
   );
 
-  server.registerTool(
+  registerAppTool(server,
     "get_report_status",
     {
       title: "Get sales report status",
@@ -872,6 +879,7 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
       inputSchema: toolInputSchemas.get_report_status,
       outputSchema: reportStatusViewSchema,
       annotations: { title: "Get sales report status", readOnlyHint: true, destructiveHint: false },
+      _meta: { ui: { resourceUri: widgetUris.taskStatus } },
     },
     async ({ runId }) => {
       try {

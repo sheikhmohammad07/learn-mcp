@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { viteSingleFile } from "vite-plugin-singlefile";
 import type { InlineConfig } from "vite";
 
-export const widgetNames = ["orders-table", "sales-chart", "order-form"] as const;
+export const widgetNames = ["orders-table", "sales-chart", "order-form", "task-status"] as const;
 export type WidgetName = (typeof widgetNames)[number];
 
 const stepRoot = fileURLToPath(new URL(".", import.meta.url));
