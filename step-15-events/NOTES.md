@@ -52,3 +52,21 @@ Events are small facts, not commands. The server records them; the model (or a w
 2. The model calls `list_orders` (filtered) or opens the `orders-table` / `sales-chart` widget to show the updated picture; it does not trust the event payload as the full record, it uses the ID to fetch the scoped data.
 
 In both cases the event carries only IDs/small facts, the follow-up action is an explicit tool call, and every read/write stays inside the same authenticated company.
+
+## How to trigger and confirm each event (deployed server)
+
+Prereq: deployed `/mcp` URL connected in the client, signed in to a company, and the company has at least one customer and one product (and migrations applied, including `025_events.sql`).
+
+1. **`order.created`**
+   - Trigger: call `create_order` with a real `customerId`/`items` (or build a draft and `submit_draft`).
+   - Confirm: call `list_recent_events` (or `list_recent_events` with `eventTypes: ["order.created"]`). The new event shows `eventType: "order.created"` with `orderId`, `total`, `customer`, etc.
+
+2. **`sales.threshold_reached`**
+   - Trigger: set a low threshold so the next order crosses it, e.g. `update_company_settings` with `salesThreshold: 0.01` (keep currency/fiscal month). Then create an order in that month (`create_order`). The threshold event emits once per company + month + threshold value.
+   - Confirm: call `list_recent_events` with `eventTypes: ["sales.threshold_reached"]`. You should see one event with `month`, `totalSales`, `threshold`, `triggerOrderId`. Creating another order in the same month/threshold should NOT add a second `sales.threshold_reached` (dedupe mark).
+
+3. **Duplicate delivery is ignored**
+   - Subscribe a webhook (`subscribe_to_events`, `deliveryMode: "webhook"`, an https endpoint you control). Trigger an order. The queue delivers and records a row in `event_deliveries`; a redelivered queue message finds that row and skips the POST (covered by `test/events.test.ts` “records a delivery once...”).
+
+4. **Cross-company isolation**
+   - With two companies, create an order in company A and call `list_recent_events` as company B — it returns none (covered by `test/events.test.ts` / tenancy tests; RLS scopes by `org_id`).
