@@ -34,24 +34,62 @@ export type EventTypeName = (typeof eventTypeNames)[number];
 export const deliveryModes = ["poll", "push", "webhook"] as const;
 export type DeliveryMode = (typeof deliveryModes)[number];
 
+/** Where the business change came from; stored on the event for audit/debugging. */
 export const eventSources = ["create_order", "submit_draft", "bulk_import"] as const;
 export type EventSource = (typeof eventSources)[number];
 
+/**
+ * `order.created`
+ *
+ * Meaning: one order was committed for this company (from `create_order`,
+ * `submit_draft`, or a bulk import row). It is written in the same transaction
+ * as the order, so the event exists only when the order exists.
+ *
+ * Small, actionable payload: just the facts a subscriber needs to react — which
+ * order, when it was placed, how many lines it has, its total, and which
+ * customer it belongs to. No line items, prices per line, or personal data
+ * beyond the customer's display name. A client that needs the full order calls
+ * the normal read tools (`list_orders`) scoped to the same company.
+ */
 export const orderCreatedPayloadSchema = z.object({
+  /** The new order's ID (use with `list_orders` / order tools for full details). */
   orderId: z.string(),
+  /** Business date of the order (YYYY-MM-DD). */
   orderDate: z.string(),
+  /** Number of line items on the order, so a client can gauge size without loading lines. */
   lineCount: z.number().int(),
+  /** Order total as a decimal string (matches the company's currency). */
   total: z.string(),
+  /** Three-letter currency code for `total`. */
   currency: z.string(),
+  /** The customer the order belongs to (ID for follow-up lookups, name for display). */
   customer: z.object({ id: z.string(), name: z.string() }),
 }).strict();
 export type OrderCreatedPayload = z.infer<typeof orderCreatedPayloadSchema>;
 
+/**
+ * `sales.threshold_reached`
+ *
+ * Meaning: this company's month-to-date sales total crossed its configured
+ * `salesThreshold` for the order's month. It is emitted once per company,
+ * month, and threshold value (enforced by `event_threshold_marks` + dedupe key),
+ * so the same crossing is never announced twice even if more orders follow.
+ *
+ * Small, actionable payload: the month, the total at the point of the crossing,
+ * the threshold that was crossed, the currency, and the order that triggered
+ * the check. No order list or customer details. A client can raise an alert or
+ * show a banner, then call `get_sales_summary` for the full picture.
+ */
 export const salesThresholdReachedPayloadSchema = z.object({
+  /** The sales month that crossed the threshold (YYYY-MM). */
   month: z.string().regex(/^\d{4}-\d{2}$/),
+  /** Month-to-date sales total at the time of the crossing, as a decimal string. */
   totalSales: z.string(),
+  /** The configured threshold that was crossed, as a decimal string. */
   threshold: z.string(),
+  /** Three-letter currency code for `totalSales` / `threshold`. */
   currency: z.string(),
+  /** The order whose commit triggered this threshold check. */
   triggerOrderId: z.string(),
 }).strict();
 export type SalesThresholdReachedPayload = z.infer<typeof salesThresholdReachedPayloadSchema>;
