@@ -13,6 +13,11 @@ import {
   getReportStatusInputSchema,
   startSalesReportInputSchema,
 } from "./reports";
+import {
+  listRecentEventsInputSchema,
+  subscribeToEventsInputSchema,
+  unsubscribeFromEventsInputSchema,
+} from "./events";
 
 export const toolInputSchemas = {
   describe_schema: z.object({}).strict(),
@@ -81,4 +86,10 @@ export const toolInputSchemas = {
   generate_sales_report: generateSalesReportInputSchema,
   get_report_status: getReportStatusInputSchema,
   approve_report: approveReportInputSchema,
+  // Events: the fallback delivery surface for every client, plus explicit
+  // subscription management for clients that keep their own subscription list.
+  list_recent_events: listRecentEventsInputSchema,
+  list_event_subscriptions: z.object({}).strict(),
+  subscribe_to_events: subscribeToEventsInputSchema,
+  unsubscribe_from_events: unsubscribeFromEventsInputSchema,
 };

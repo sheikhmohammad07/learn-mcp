@@ -29,6 +29,17 @@ import {
   refuseImportRecord,
 } from "./imports";
 import { handleImportQueueBatch } from "./import-queue";
+import { EVENTS_DLQ_NAME, EVENTS_QUEUE_NAME, handleEventQueueBatch } from "./event-queue";
+import {
+  enqueueBusinessEvents,
+  eventSubscriptionViewSchema,
+  generateWebhookSecret,
+  listEventSubscriptionRows,
+  listRecentEvents,
+  removeEventSubscription,
+  upsertEventSubscription,
+  validateWebhookUrl,
+} from "./events";
 import { answerBusinessQuestion, businessQuestions, compareSalesDesigns, createOrder, describeSalesSchema, getSalesSummary, listOrders, searchOrderOptions } from "./sales";
 import { companySettingsSchema, defaultCompanySettings, getCompanySettings, saveCompanySettings, type CompanySettings } from "./company-settings";
 import { inviteCompanyMember, listMyCompanies, removeCompanyMember, requireCompanyAdmin, TenantToolError, type OrganizationManagementAdapter } from "./company-management";
@@ -136,6 +147,19 @@ async function enforceWriteRateLimit(tenant: TenantContext) {
     console.error("Write rate limit check failed.", error);
     return errorResult("The write rate limiter could not be reached. Try again shortly.");
   }
+}
+
+/** Explain an events tool failure in words the model can pass on. */
+function eventErrorResult(error: unknown) {
+  if (error instanceof z.ZodError) {
+    const issues = error.issues.map((issue) => `${issue.path.join(".") || "input"}: ${issue.message}`).join(" ");
+    return errorResult(`Invalid events input. ${issues}`);
+  }
+  // A cursor from another company or another filter is refused here, with the
+  // message the cursor decoder wrote for the user.
+  if (error instanceof RangeError) return errorResult(error.message);
+  console.error("Event request failed.", error);
+  return errorResult("The event request could not be completed. Check the database connection and try again.");
 }
 
 function draftErrorResult(error: unknown) {
@@ -576,10 +600,18 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
         const limited = await enforceWriteRateLimit(tenant);
         if (limited) return limited;
         const input = { customerId, orderDate: orderDate ?? new Date().toISOString().slice(0, 10), items };
-        const result = await withTenantDatabase(tenant, env, (client) => createOrder(client, tenant.orgId, input));
+        const created = await withTenantDatabase(tenant, env, async (client) =>
+          createOrder(client, tenant.orgId, input, {
+            actorUserId: tenant.userId,
+            source: "create_order",
+          }));
+        // Publishing starts only now: the order and its outbox rows are
+        // committed, and a failed queue send must never undo them.
+        const { eventIds, ...output } = created;
+        await enqueueBusinessEvents(env, tenant, eventIds);
         return {
-          content: [{ type: "text", text: `Created order ${result.orderId} with ${result.lineCount} line(s), total ${result.total}.` }],
-          structuredContent: result,
+          content: [{ type: "text", text: `Created order ${created.orderId} with ${created.lineCount} line(s), total ${created.total}.` }],
+          structuredContent: output,
         };
       } catch (error) {
         return databaseErrorResult(error);
@@ -682,7 +714,7 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
               customerId: draft.customerId,
               ...(draft.orderDate !== undefined ? { orderDate: draft.orderDate } : {}),
               items: draft.items,
-            })));
+            }, { actorUserId: tenant.userId, source: "submit_draft" })));
         if (result.status === "empty") {
           return errorResult("There is no draft order to submit. Add items with add_to_draft first.");
         }
@@ -690,9 +722,12 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
           return errorResult("This draft order is already being submitted. Wait for the first submit to finish.");
         }
         const order = result.order;
+        // Publish after the order and its outbox rows have committed.
+        const { eventIds, ...output } = order;
+        await enqueueBusinessEvents(env, tenant, eventIds);
         return {
           content: [{ type: "text", text: `Created order ${order.orderId} from the draft with ${order.lineCount} line(s), total ${order.total}. The draft is cleared.` }],
-          structuredContent: order,
+          structuredContent: output,
         };
       } catch (error) {
         return databaseErrorResult(error);
@@ -1166,6 +1201,176 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
     },
   );
 
+  server.registerTool(
+    "list_recent_events",
+    {
+      title: "List recent company events",
+      description: "Read the newest events recorded for the signed-in company: order.created when an order commits and sales.threshold_reached when a month's sales first cross the company threshold, newest first. This is the delivery surface for clients without the MCP Events extension and the way to catch up after a disconnect. An event carries IDs and small facts only, so call list_orders or get_sales_summary for the full records behind it.",
+      inputSchema: toolInputSchemas.list_recent_events,
+      outputSchema: z.object({
+        events: z.array(z.object({
+          eventId: z.string(),
+          eventType: z.string(),
+          occurredAt: z.string(),
+          payload: rowSchema,
+        })),
+        nextCursor: z.string().nullable(),
+      }),
+      annotations: { title: "List recent company events", readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+    },
+    async (input) => {
+      try {
+        const parsed = toolInputSchemas.list_recent_events.parse(input);
+        const page = await withTenantDatabase(tenant, env, (client) => listRecentEvents(client, tenant.orgId, parsed));
+        const lines = page.events.map((event) => `- ${event.eventType} at ${event.occurredAt} (${event.eventId})`);
+        const text = page.events.length === 0
+          ? "No events recorded for this company yet."
+          : `${page.events.length} event(s), newest first:\n${lines.join("\n")}${page.nextCursor ? "\nCall again with the returned nextCursor for older events." : "\nThese are the oldest events for this filter."}`;
+        return {
+          content: [{ type: "text", text }],
+          structuredContent: { events: page.events, nextCursor: page.nextCursor },
+        };
+      } catch (error) {
+        return eventErrorResult(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    "list_event_subscriptions",
+    {
+      title: "List event subscriptions",
+      description: "Show the signed-in user's own event subscriptions for the signed-in company: which event type, which delivery mode, the endpoint for webhook mode, whether it is still active, and the last event this user acked. Another user's and another company's subscriptions are never visible.",
+      inputSchema: toolInputSchemas.list_event_subscriptions,
+      outputSchema: z.object({ subscriptions: z.array(eventSubscriptionViewSchema) }),
+      annotations: { title: "List event subscriptions", readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+    },
+    async () => {
+      try {
+        const stub = userStateStub(tenant);
+        const rows = await withTenantDatabase(tenant, env, (client) =>
+          listEventSubscriptionRows(client, tenant.orgId, tenant.userId));
+        const own = await stub.listEventSubscriptions();
+        const ownIds = new Set(own.map((entry) => entry.subscriptionId));
+        const subscriptions = [];
+        for (const row of rows) {
+          // The Durable Object holds what this user acked; the row holds what
+          // delivery uses. Prefer the user's own cursor when it exists.
+          const acked = ownIds.has(row.subscriptionId) ? await stub.getEventCursor(row.subscriptionId) : null;
+          subscriptions.push({ ...row, lastAckedEventId: acked ?? row.lastAckedEventId });
+        }
+        const text = subscriptions.length === 0
+          ? "This user has no event subscriptions in this company."
+          : `${subscriptions.length} subscription(s): ${subscriptions.map((entry) => `${entry.eventType} by ${entry.deliveryMode}${entry.active ? "" : " (inactive)"}`).join("; ")}.`;
+        return {
+          content: [{ type: "text", text }],
+          structuredContent: { subscriptions },
+        };
+      } catch (error) {
+        return eventErrorResult(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    "subscribe_to_events",
+    {
+      title: "Subscribe to company events",
+      description: "Create or reactivate one event subscription for the signed-in user in the signed-in company. poll mode records the intent and is served by list_recent_events; webhook mode also needs webhookUrl, an https endpoint that accepts signed POST deliveries, and returns a signing secret exactly once, shown only on the call that creates the row; push mode is reserved for a client that holds a live connection. Subscribing does not replay old events unless you pass a cursor.",
+      inputSchema: toolInputSchemas.subscribe_to_events,
+      outputSchema: z.object({
+        subscriptionId: z.string(),
+        eventType: z.string(),
+        deliveryMode: z.string(),
+        webhookUrl: z.string().nullable(),
+        webhookSecret: z.string().nullable(),
+      }),
+      annotations: { title: "Subscribe to company events", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    },
+    async (args) => {
+      try {
+        const limited = await enforceWriteRateLimit(tenant);
+        if (limited) return limited;
+        const input = toolInputSchemas.subscribe_to_events.parse(args);
+        if (input.deliveryMode === "webhook") {
+          // Rejected here as well as at send time: a bad endpoint should fail
+          // while the user is still watching, not in a background retry.
+          const rejection = validateWebhookUrl(input.webhookUrl ?? "");
+          if (rejection) return errorResult(rejection);
+        }
+        const secret = input.deliveryMode === "webhook" ? generateWebhookSecret() : null;
+        const saved = await withTenantDatabase(tenant, env, (client) =>
+          upsertEventSubscription(client, {
+            orgId: tenant.orgId,
+            userId: tenant.userId,
+            eventType: input.eventType,
+            deliveryMode: input.deliveryMode,
+            webhookUrl: input.webhookUrl ?? null,
+            webhookSecret: secret,
+            cursor: input.cursor ?? null,
+          }));
+        const stub = userStateStub(tenant);
+        await stub.upsertEventSubscription({
+          subscriptionId: saved.subscriptionId,
+          eventType: input.eventType,
+          deliveryMode: input.deliveryMode,
+          webhookUrl: input.webhookUrl ?? null,
+          createdAt: new Date().toISOString(),
+        });
+        if (input.cursor) await stub.ackEventCursor(saved.subscriptionId, input.cursor);
+        // A re-subscribe reactivates an existing row, whose secret was issued
+        // once and is not returned again.
+        const webhookSecret = saved.created ? saved.webhookSecret : null;
+        const modeNote = input.deliveryMode === "webhook"
+          ? "Deliveries are signed; store the secret now if one was returned, because it is not shown again."
+          : input.deliveryMode === "push"
+            ? "Push needs a client that holds a live connection; until then read events with list_recent_events."
+            : "Read events for this subscription with list_recent_events.";
+        return {
+          content: [{ type: "text", text: `Subscribed to ${input.eventType} with ${input.deliveryMode} delivery. ${modeNote}` }],
+          structuredContent: {
+            subscriptionId: saved.subscriptionId,
+            eventType: input.eventType,
+            deliveryMode: input.deliveryMode,
+            webhookUrl: input.webhookUrl ?? null,
+            webhookSecret,
+          },
+        };
+      } catch (error) {
+        return eventErrorResult(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    "unsubscribe_from_events",
+    {
+      title: "Unsubscribe from company events",
+      description: "Deactivate one of the signed-in user's event subscriptions by the subscriptionId from subscribe_to_events or list_event_subscriptions. Deliveries to it stop immediately; a webhook endpoint is no longer called for later events.",
+      inputSchema: toolInputSchemas.unsubscribe_from_events,
+      outputSchema: z.object({ subscriptionId: z.string(), removed: z.boolean() }),
+      annotations: { title: "Unsubscribe from company events", readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async ({ subscriptionId }) => {
+      try {
+        const limited = await enforceWriteRateLimit(tenant);
+        if (limited) return limited;
+        const removed = await withTenantDatabase(tenant, env, (client) =>
+          removeEventSubscription(client, tenant.orgId, tenant.userId, subscriptionId));
+        if (!removed) {
+          return errorResult("No active subscription with that ID exists for this user in this company.");
+        }
+        await userStateStub(tenant).removeEventSubscription(subscriptionId);
+        return {
+          content: [{ type: "text", text: `Unsubscribed ${subscriptionId}. Later events will not be delivered to it.` }],
+          structuredContent: { subscriptionId, removed: true },
+        };
+      } catch (error) {
+        return eventErrorResult(error);
+      }
+    },
+  );
+
   return server;
 }
 
@@ -1243,6 +1448,13 @@ export default {
     return auth.handler(request);
   },
   async queue(batch: MessageBatch<unknown>, workerEnv: Env, _ctx: ExecutionContext): Promise<void> {
+    // Two independent queues share this Worker: order imports and event
+    // publishing. Dispatching by queue name keeps a slow webhook from holding
+    // up an import batch and gives each one its own retry policy.
+    if (batch.queue === EVENTS_QUEUE_NAME || batch.queue === EVENTS_DLQ_NAME) {
+      await handleEventQueueBatch(batch, workerEnv);
+      return;
+    }
     await handleImportQueueBatch(batch, workerEnv);
   },
 } satisfies ExportedHandler<Env>;

@@ -44,6 +44,11 @@ export default defineConfig({
 			ORDER_IMPORTS_QUEUE: bindings.queue({
 				name: "learn-mcp-step-15-order-imports",
 			}),
+			// Publishing events is its own queue: a slow webhook must never hold
+			// up an order import, and a failing consumer has its own DLQ.
+			EVENTS_QUEUE: bindings.queue({
+				name: "learn-mcp-step-15-events",
+			}),
 			SALES_REPORT_WORKFLOW: bindings.workflow({
 				name: "generate-sales-report-step-15",
 				worker: "learn-mcp-step-15",
@@ -70,6 +75,20 @@ export default defineConfig({
 			}),
 			triggers.queue({
 				name: "learn-mcp-step-15-order-imports-dlq",
+				maxBatchSize: 10,
+				maxBatchTimeout: 5,
+				maxRetries: 3,
+			}),
+			triggers.queue({
+				name: "learn-mcp-step-15-events",
+				deadLetterQueue: "learn-mcp-step-15-events-dlq",
+				maxBatchSize: 10,
+				maxBatchTimeout: 5,
+				maxRetries: 5,
+				retryDelay: 30,
+			}),
+			triggers.queue({
+				name: "learn-mcp-step-15-events-dlq",
 				maxBatchSize: 10,
 				maxBatchTimeout: 5,
 				maxRetries: 3,

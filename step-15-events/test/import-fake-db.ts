@@ -1,4 +1,5 @@
 import type { Client } from "pg";
+import { createFakeEventDatabase, createFakeEventState, type FakeEventState } from "./event-fake-db";
 
 export type FakeImport = {
   orgId: string;
@@ -33,6 +34,7 @@ export type FakeImportState = {
   imports: Map<string, FakeImport>;
   rows: Map<string, FakeImportRow>;
   customers: Map<string, string>;
+  customerNames: Map<string, string>;
   products: Map<string, { productId: string; listPrice: string }>;
   orders: Map<string, FakeOrder>;
   nextOrderId: number;
@@ -47,6 +49,7 @@ export function createFakeImportState(): FakeImportState {
     imports: new Map(),
     rows: new Map(),
     customers: new Map(),
+    customerNames: new Map(),
     products: new Map(),
     orders: new Map(),
     nextOrderId: 9001,
@@ -69,8 +72,17 @@ export function seedImport(
   });
 }
 
-export function seedCustomer(state: FakeImportState, orgId: string, email: string, customerId: string): void {
+export function seedCustomer(
+  state: FakeImportState,
+  orgId: string,
+  email: string,
+  customerId: string,
+  // The display name travels with the customer so an `order.created` event can
+  // carry it; it is not used for matching.
+  customerName = `Customer ${customerId}`,
+): void {
   state.customers.set(`${orgId}:${email.toLowerCase()}`, customerId);
+  state.customerNames.set(`${orgId}:${customerId}`, customerName);
 }
 
 export function seedProduct(
@@ -90,8 +102,14 @@ type QueryResult = { rows: Record<string, unknown>[]; rowCount: number };
  * matches SQL by shape and keeps rows per company, so tests can prove
  * idempotency and tenant scoping without Postgres.
  */
-export function createFakeImportDatabase(state: FakeImportState = createFakeImportState()) {
+export function createFakeImportDatabase(
+  state: FakeImportState = createFakeImportState(),
+  eventState: FakeEventState = createFakeEventState(),
+) {
   const queries: Array<{ sql: string; values: unknown[] }> = [];
+  // Event tables share the transaction with an import batch, so the same fake
+  // answers both: unknown queries fall through to the event database.
+  const eventDatabase = createFakeEventDatabase(eventState, queries);
 
   async function query(sql: string, values: unknown[] = []): Promise<QueryResult> {
     queries.push({ sql, values });
@@ -147,7 +165,9 @@ export function createFakeImportDatabase(state: FakeImportState = createFakeImpo
       const [orgId, emails] = values as [string, string[]];
       const rows = emails.flatMap((email) => {
         const customerId = state.customers.get(`${orgId}:${email}`);
-        return customerId ? [{ customer_id: customerId, email }] : [];
+        if (!customerId) return [];
+        const customerName = state.customerNames.get(`${orgId}:${customerId}`) ?? `Customer ${customerId}`;
+        return [{ customer_id: customerId, email, customer_name: customerName }];
       });
       return { rows, rowCount: rows.length };
     }
@@ -268,7 +288,20 @@ export function createFakeImportDatabase(state: FakeImportState = createFakeImpo
       return { rows, rowCount: rows.length };
     }
 
-    throw new Error(`Fake import database does not handle this query: ${sql}`);
+    // The month total the threshold check reads comes from this fake's own
+    // orders, so an import that crosses the threshold is visible here.
+    if (sql.includes("coalesce(sum(i.quantity * i.unit_price)")) {
+      const [orgId, from, to] = values as [string, string, string];
+      const total = [...state.orders.values()]
+        .filter((order) => order.orgId === orgId && order.orderDate >= from && order.orderDate < to)
+        .reduce((sum, order) => sum + Number(order.unitPrice) * order.quantity, 0);
+      return { rows: [{ total: total.toFixed(2) }], rowCount: 1 };
+    }
+
+    // Everything else (the event outbox, subscriptions, deliveries, the
+    // threshold mark and company settings) is answered by the event database,
+    // because one transaction writes both kinds of row.
+    return eventDatabase.query(sql, values);
   }
 
   return { client: { query } as unknown as Client, state, queries };

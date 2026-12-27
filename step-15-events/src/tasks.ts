@@ -139,7 +139,14 @@ async function assertVisible(tenant: TenantContext, bindings: ReportBindings, ta
 export function registerTaskHandlers(server: McpServer, tenant: TenantContext, bindings: ReportBindings): void {
   const low = server.server as unknown as {
     registerCapabilities: (caps: unknown) => void;
-    setRequestHandler: (method: string, handler: (request: any) => Promise<any>) => void;
+    // `tasks/update` has no wire schema in the SDK's registries, so the SDK
+    // only accepts it with an explicit params schema (the three-argument form);
+    // registering it as a bare handler throws and breaks every request on the
+    // server, which is why the overloads are spelled out here.
+    setRequestHandler: {
+      (method: string, handler: (request: any) => Promise<any>): void;
+      (method: string, schemas: { params: unknown }, handler: (params: any) => Promise<any>): void;
+    };
   };
 
   low.registerCapabilities(TASKS_CAPABILITY);
@@ -176,8 +183,8 @@ export function registerTaskHandlers(server: McpServer, tenant: TenantContext, b
     return taskResult(record, view?.workflowStatus ?? "unknown");
   });
 
-  low.setRequestHandler("tasks/update", async (request: any) => {
-    const { taskId, inputResponses } = taskUpdateParams.parse(request.params ?? {});
+  low.setRequestHandler("tasks/update", { params: taskUpdateParams }, async (params: any) => {
+    const { taskId, inputResponses } = taskUpdateParams.parse(params ?? {});
     const record = await getRecord(tenant, taskId, bindings);
     if (!record) throw Object.assign(new Error(`Task ${taskId} was not found for this company.`), { code: -32602 });
     const role = await lookupMemberRole(bindings.AUTH_DB, tenant.userId, tenant.orgId);

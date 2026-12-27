@@ -9,6 +9,6 @@ describe("MCP App widget assets", () => {
       expect(html, name).not.toMatch(/<script\b[^>]*\bsrc\s*=/i);
       expect(html, name).not.toMatch(/<link\b[^>]*\bhref\s*=/i);
     }
-    expect(Object.keys(widgetHtml).sort()).toEqual(["order-form", "orders-table", "sales-chart"]);
+    expect(Object.keys(widgetHtml).sort()).toEqual(["order-form", "orders-table", "sales-chart", "task-status"]);
   });
 });

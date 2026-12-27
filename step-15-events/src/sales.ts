@@ -1,5 +1,6 @@
 import type { Client } from "pg";
 import { z } from "zod";
+import { recordOrderCreated, type EventSource } from "./events";
 
 export type OrderFilters = {
   fromDate?: string;
@@ -254,14 +255,21 @@ export const createOrderInputSchema = z.object({
 
 export type NewOrder = z.infer<typeof createOrderInputSchema>;
 
-export async function createOrder(client: Client, orgId: string, input: NewOrder) {
+export type OrderEmission = {
+  /** The verified user whose action created the order; never taken from input. */
+  actorUserId: string;
+  source: EventSource;
+};
+
+export async function createOrder(client: Client, orgId: string, input: NewOrder, emission: OrderEmission) {
   const validated = createOrderInputSchema.parse(input);
   const orderDate = validated.orderDate ?? new Date().toISOString().slice(0, 10);
-  const customer = await client.query(
-    "SELECT 1 FROM customers WHERE org_id = $1 AND customer_id = $2::bigint",
+  const customer = await client.query<{ customer_name: string }>(
+    "SELECT customer_name FROM customers WHERE org_id = $1 AND customer_id = $2::bigint",
     [orgId, validated.customerId],
   );
-  if (customer.rowCount !== 1) throw new Error("CUSTOMER_OR_PRODUCT_UNAVAILABLE");
+  const customerName = customer.rows[0]?.customer_name;
+  if (customer.rowCount !== 1 || customerName === undefined) throw new Error("CUSTOMER_OR_PRODUCT_UNAVAILABLE");
 
   const productIds = validated.items.map((item) => item.productId);
   const products = await client.query<{ product_id: string; list_price: string }>(
@@ -293,7 +301,23 @@ export async function createOrder(client: Client, orgId: string, input: NewOrder
     totalCents += priceCents * BigInt(item.quantity);
   }
   const total = `${totalCents / 100n}.${(totalCents % 100n).toString().padStart(2, "0")}`;
-  return { orderId, orderDate, lineCount: validated.items.length, total };
+  // The outbox rows are written in this same transaction, so an order and its
+  // events commit or roll back together; publishing happens after the commit.
+  const eventIds = await recordOrderCreated(
+    client,
+    { orgId, actorUserId: emission.actorUserId, source: emission.source },
+    {
+      orderId,
+      orderDate,
+      lineCount: validated.items.length,
+      total,
+      customerId: validated.customerId,
+      customerName,
+    },
+  );
+  // The display name travels with the order only so the outbox event can carry
+  // it; tool output keeps the same four fields it always had.
+  return { orderId, orderDate, lineCount: validated.items.length, total, customerName, eventIds };
 }
 
 export const businessQuestions = [

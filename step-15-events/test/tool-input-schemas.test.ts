@@ -35,6 +35,10 @@ const validInputs: Record<keyof typeof toolInputSchemas, Record<string, unknown>
   start_sales_report: { year: 2025 },
   get_report_status: { runId: "11111111-1111-4111-8111-111111111111" },
   approve_report: { runId: "11111111-1111-4111-8111-111111111111" },
+  list_recent_events: {},
+  list_event_subscriptions: {},
+  subscribe_to_events: { eventType: "order.created", deliveryMode: "poll" },
+  unsubscribe_from_events: { subscriptionId: "11111111-1111-4111-8111-111111111111" },
 };
 
 describe("tool tenant identity inputs", () => {

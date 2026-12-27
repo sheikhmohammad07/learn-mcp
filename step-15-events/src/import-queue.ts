@@ -8,6 +8,7 @@ import {
 } from "./imports";
 import { lookupMemberRole, resolveTenantRoute, type TenantRoute } from "./tenant";
 import { withTenantDatabase } from "./tenant-db";
+import { enqueueBusinessEvents, type EventQueueSender } from "./events";
 
 export const ORDER_IMPORTS_QUEUE_NAME = "learn-mcp-step-15-order-imports";
 export const ORDER_IMPORTS_DLQ_NAME = "learn-mcp-step-15-order-imports-dlq";
@@ -16,6 +17,8 @@ export type ImportQueueBindings = {
   AUTH_DB: D1Database;
   HYPERDRIVE: { connectionString: string };
   HYPERDRIVE_ENTERPRISE_STOCKROOM?: { connectionString: string };
+  /** Optional so tests can run a batch without a queue; publishing is best effort. */
+  EVENTS_QUEUE?: EventQueueSender;
 };
 
 export type ImportQueueDeps = {
@@ -98,6 +101,10 @@ export async function processImportMessage(
     });
     return { outcome: "skipped" };
   }
+  // The orders and their outbox rows are committed, so publishing may start.
+  // A failed send is logged, not faked: the events stay in the outbox where
+  // list_recent_events can still show them.
+  await enqueueBusinessEvents(bindings, message.tenant, result.eventIds);
   return { outcome: "processed" };
 }
 

@@ -1,6 +1,7 @@
 import type { Client } from "pg";
 import { z } from "zod";
 import type { TenantEnvelope } from "./tenant";
+import { recordOrderCreated } from "./events";
 
 export const MAX_CSV_CHARS = 100_000;
 export const MAX_IMPORT_ROWS = 1_000;
@@ -387,6 +388,8 @@ type ImportBatchResult = {
   rowsDone: number;
   rowsFailed: number;
   totalRows: number;
+  /** Outbox rows written by this batch; publish them after the transaction commits. */
+  eventIds: string[];
 };
 
 async function lockImport(
@@ -457,8 +460,16 @@ type PreparedRow =
   | { rowNumber: number; valid: true; row: ValidatedImportRow }
   | { rowNumber: number; valid: false; reason: string };
 
-type CustomerLookup = { customer_id: string; email: string };
+type CustomerLookup = { customer_id: string; email: string; customer_name: string };
 type ProductLookup = { product_id: string; product_sku: string; list_price: string };
+
+/** One imported line's total as a two-decimal string, from the catalog price. */
+function importedLineTotal(quantity: number, unitPrice: string): string {
+  const [whole, fraction = ""] = unitPrice.split(".");
+  const priceCents = BigInt(whole || "0") * 100n + BigInt(fraction.padEnd(2, "0").slice(0, 2));
+  const totalCents = priceCents * BigInt(quantity);
+  return `${totalCents / 100n}.${(totalCents % 100n).toString().padStart(2, "0")}`;
+}
 
 /**
  * Apply one queued batch inside a tenant transaction. Rows already recorded for
@@ -471,14 +482,14 @@ export async function applyImportBatch(
   message: ImportBatchMessage,
 ): Promise<ImportBatchResult> {
   const locked = await lockImport(client, orgId, message.importId);
-  if (!locked) return { outcome: "missing", status: null, rowsDone: 0, rowsFailed: 0, totalRows: 0 };
+  if (!locked) return { outcome: "missing", status: null, rowsDone: 0, rowsFailed: 0, totalRows: 0, eventIds: [] };
   const currentStatus = parseImportStatus(locked.status);
   const totalRows = Number(locked.total_rows);
   if (locked.created_by !== message.tenant.userId) {
-    return { outcome: "not_owner", status: currentStatus, rowsDone: 0, rowsFailed: 0, totalRows };
+    return { outcome: "not_owner", status: currentStatus, rowsDone: 0, rowsFailed: 0, totalRows, eventIds: [] };
   }
   if (currentStatus === "refused" || currentStatus === "completed") {
-    return { outcome: "closed", status: currentStatus, rowsDone: 0, rowsFailed: 0, totalRows };
+    return { outcome: "closed", status: currentStatus, rowsDone: 0, rowsFailed: 0, totalRows, eventIds: [] };
   }
 
   if (currentStatus === "queued") {
@@ -495,6 +506,8 @@ export async function applyImportBatch(
     [orgId, message.importId, message.rows.map((row) => row.rowNumber)],
   );
   const recorded = new Set(existingRows.rows.map((row) => Number(row.row_number)));
+  /** Outbox rows written by this batch, published only after it commits. */
+  const eventIds: string[] = [];
 
   const prepared: PreparedRow[] = message.rows.map((row) => {
     if (row.error) return { rowNumber: row.rowNumber, valid: false, reason: row.error };
@@ -511,12 +524,14 @@ export async function applyImportBatch(
   const customerRows: CustomerLookup[] = emails.length === 0
     ? []
     : (await client.query<CustomerLookup>(
-        `SELECT customer_id::text, lower(email) AS email
+        `SELECT customer_id::text, lower(email) AS email, customer_name
            FROM public.customers
           WHERE org_id = $1 AND lower(email) = ANY($2::text[])`,
         [orgId, emails],
       )).rows;
-  const customerByEmail = new Map(customerRows.map((row) => [row.email, row.customer_id]));
+  // The display name rides along only so the `order.created` payload can carry
+  // it; no email or other customer detail leaves the database with the event.
+  const customerByEmail = new Map(customerRows.map((row) => [row.email, { id: row.customer_id, name: row.customer_name }]));
 
   const productRows: ProductLookup[] = skus.length === 0
     ? []
@@ -533,25 +548,26 @@ export async function applyImportBatch(
       await recordFailedRow(client, orgId, message.importId, row.rowNumber, row.reason);
       continue;
     }
-    const customerId = customerByEmail.get(row.row.customerEmail);
+    const customer = customerByEmail.get(row.row.customerEmail);
     const product = productBySku.get(row.row.productSku);
     const missing: string[] = [];
-    if (!customerId) missing.push(`Customer email ${row.row.customerEmail} was not found in this company.`);
+    if (!customer) missing.push(`Customer email ${row.row.customerEmail} was not found in this company.`);
     if (!product) missing.push(`Product SKU ${row.row.productSku} was not found in this company.`);
     if (missing.length > 0) {
       await recordFailedRow(client, orgId, message.importId, row.rowNumber, missing.join(" "));
       continue;
     }
-    if (!customerId || !product) continue;
+    if (!customer || !product) continue;
 
     const inserted = await client.query<{ order_id: string }>(
       `INSERT INTO public.orders (org_id, customer_id, order_date, import_id, import_row_number)
        VALUES ($1, $2::bigint, $3::date, $4::uuid, $5)
        ON CONFLICT (org_id, import_id, import_row_number) WHERE import_id IS NOT NULL DO NOTHING
        RETURNING order_id::text`,
-      [orgId, customerId, row.row.orderDate, message.importId, row.rowNumber],
+      [orgId, customer.id, row.row.orderDate, message.importId, row.rowNumber],
     );
     let orderId = inserted.rows[0]?.order_id;
+    const createdNow = orderId !== undefined;
     if (orderId) {
       await client.query(
         `INSERT INTO public.order_items (org_id, order_id, line_number, product_id, quantity, unit_price)
@@ -574,10 +590,29 @@ export async function applyImportBatch(
        ON CONFLICT (org_id, import_id, row_number) DO NOTHING`,
       [orgId, message.importId, row.rowNumber, orderId],
     );
+
+    // An order written here is committed with its events in one transaction,
+    // exactly like create_order. A row whose order already existed was
+    // published by the attempt that created it, so it emits nothing new.
+    if (createdNow && orderId) {
+      const written = await recordOrderCreated(client, {
+        orgId,
+        actorUserId: message.tenant.userId,
+        source: "bulk_import",
+      }, {
+        orderId,
+        orderDate: row.row.orderDate,
+        lineCount: 1,
+        total: importedLineTotal(row.row.quantity, product.list_price),
+        customerId: customer.id,
+        customerName: customer.name,
+      });
+      eventIds.push(...written);
+    }
   }
 
   const refreshed = await refreshImportStatus(client, orgId, message.importId, totalRows);
-  return { outcome: "processed", ...refreshed, totalRows };
+  return { outcome: "processed", ...refreshed, totalRows, eventIds };
 }
 
 export const DEAD_LETTER_ROW_REASON =
@@ -590,21 +625,22 @@ export async function failDeadLetterBatch(
   message: ImportBatchMessage,
 ): Promise<ImportBatchResult> {
   const locked = await lockImport(client, orgId, message.importId);
-  if (!locked) return { outcome: "missing", status: null, rowsDone: 0, rowsFailed: 0, totalRows: 0 };
+  if (!locked) return { outcome: "missing", status: null, rowsDone: 0, rowsFailed: 0, totalRows: 0, eventIds: [] };
   const currentStatus = parseImportStatus(locked.status);
   const totalRows = Number(locked.total_rows);
   if (locked.created_by !== message.tenant.userId) {
-    return { outcome: "not_owner", status: currentStatus, rowsDone: 0, rowsFailed: 0, totalRows };
+    return { outcome: "not_owner", status: currentStatus, rowsDone: 0, rowsFailed: 0, totalRows, eventIds: [] };
   }
   if (currentStatus === "refused" || currentStatus === "completed") {
-    return { outcome: "closed", status: currentStatus, rowsDone: 0, rowsFailed: 0, totalRows };
+    return { outcome: "closed", status: currentStatus, rowsDone: 0, rowsFailed: 0, totalRows, eventIds: [] };
   }
 
   for (const row of message.rows) {
     await recordFailedRow(client, orgId, message.importId, row.rowNumber, DEAD_LETTER_ROW_REASON);
   }
   const refreshed = await refreshImportStatus(client, orgId, message.importId, totalRows);
-  return { outcome: "processed", ...refreshed, totalRows };
+  // A dead-lettered batch imported nothing, so it caused no events.
+  return { outcome: "processed", ...refreshed, totalRows, eventIds: [] };
 }
 
 type ImportStatusRow = {

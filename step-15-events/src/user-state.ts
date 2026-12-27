@@ -1,5 +1,6 @@
 import { DurableObject, env } from "cloudflare:workers";
 import { z } from "zod";
+import { deliveryModes, eventTypeNames, type DeliveryMode, type EventTypeName } from "./events";
 import { orderItemsSchema, postgresBigintId } from "./sales";
 import { tenantObjectName, type TenantContext } from "./tenant";
 
@@ -13,6 +14,28 @@ export const SUBMIT_CLAIM_MS = 2 * 60 * 1000;
 
 const draftStorageKey = "draft";
 const writeTimestampsStorageKey = "writeTimestamps";
+const eventSubscriptionsStorageKey = "eventSubscriptions";
+const eventCursorsStorageKey = "eventCursors";
+
+/** One subscription as this user's object stores it (the row in Neon is the index). */
+const storedSubscriptionSchema = z.object({
+  subscriptionId: z.string().uuid(),
+  eventType: z.enum(eventTypeNames),
+  deliveryMode: z.enum(deliveryModes),
+  webhookUrl: z.string().nullable(),
+  createdAt: z.string(),
+});
+
+export type StoredEventSubscription = z.infer<typeof storedSubscriptionSchema>;
+
+export type UpsertEventSubscriptionInput = {
+  subscriptionId: string;
+  eventType: EventTypeName;
+  deliveryMode: DeliveryMode;
+  webhookUrl: string | null;
+  /** ISO timestamp supplied by the Worker so a read never guesses at time. */
+  createdAt: string;
+};
 
 export const addToDraftInputSchema = z.object({
   customerId: postgresBigintId.describe("The signed-in company's customer ID for the draft order"),
@@ -212,6 +235,72 @@ export class UserState extends DurableObject<Env> {
     };
     await this.ctx.storage.put(draftStorageKey, draft);
     return { released: true };
+  }
+
+  /**
+   * The subscriptions this user owns in this company. The copy exists so a
+   * tool can show a user their own subscriptions without reading the shared
+   * fanout index, and so the cursor this user acked stays private to them.
+   */
+  async listEventSubscriptions(): Promise<StoredEventSubscription[]> {
+    const stored = await this.ctx.storage.get<unknown>(eventSubscriptionsStorageKey);
+    if (!Array.isArray(stored)) return [];
+    // Parse on read: a malformed or older value must not crash a tool call.
+    return stored
+      .map((value) => storedSubscriptionSchema.safeParse(value))
+      .filter((result): result is { success: true; data: StoredEventSubscription } => result.success)
+      .map((result) => result.data);
+  }
+
+  /**
+   * Remember one subscription after the Worker has written the fanout row in
+   * Neon. `subscriptionId` comes from that insert, never from tool input, so a
+   * user cannot point their copy at somebody else's subscription.
+   */
+  async upsertEventSubscription(input: UpsertEventSubscriptionInput): Promise<StoredEventSubscription> {
+    const validated = storedSubscriptionSchema.parse(input);
+    const existing = await this.listEventSubscriptions();
+    const kept = existing.filter((entry) => entry.subscriptionId !== validated.subscriptionId);
+    await this.ctx.storage.put(eventSubscriptionsStorageKey, [...kept, validated]);
+    return validated;
+  }
+
+  /** Drop one of this user's subscriptions from the copy kept here. */
+  async removeEventSubscription(subscriptionId: string): Promise<{ removed: boolean }> {
+    const existing = await this.listEventSubscriptions();
+    const kept = existing.filter((entry) => entry.subscriptionId !== subscriptionId);
+    if (kept.length === existing.length) return { removed: false };
+    await this.ctx.storage.put(eventSubscriptionsStorageKey, kept);
+    return { removed: true };
+  }
+
+  /**
+   * Record the newest event this user has been handed for one subscription, so
+   * the next `list_recent_events` call can start from there. Acks are stamped
+   * with the time they arrive, so an out-of-order ack can never rewind a newer
+   * cursor (event IDs are random UUIDs, so they cannot be compared).
+   */
+  async ackEventCursor(
+    subscriptionId: string,
+    eventId: string,
+    now: number = Date.now(),
+  ): Promise<{ cursor: string }> {
+    const stored = (await this.ctx.storage.get<Record<string, { eventId: string; at: number }>>(
+      eventCursorsStorageKey,
+    )) ?? {};
+    const current = stored[subscriptionId];
+    if (current && current.at > now) return { cursor: current.eventId };
+    stored[subscriptionId] = { eventId, at: now };
+    await this.ctx.storage.put(eventCursorsStorageKey, stored);
+    return { cursor: eventId };
+  }
+
+  /** The cursor this user last acked for one subscription, if any. */
+  async getEventCursor(subscriptionId: string): Promise<string | null> {
+    const stored = (await this.ctx.storage.get<Record<string, { eventId: string; at: number }>>(
+      eventCursorsStorageKey,
+    )) ?? {};
+    return stored[subscriptionId]?.eventId ?? null;
   }
 
   /** Delete a draft left untouched for 24 hours; reschedule if a later touch moved its expiry. */

@@ -26,6 +26,13 @@ const companyB: TenantContext = Object.freeze({
 
 type TestRow = { org_id: string; order_id: string; order_date: string; customer_id: string; customer_name: string; item_count: number; total: string };
 
+// The playbook is loaded when a skill is listed, so the tests must supply a
+// loader: the real one reads Neon, which does not exist in this environment.
+const staticPlaybookLoader: CompanyPlaybookLoader = async () => ({
+  playbook: { monthlySalesTarget: 0, productTerms: "", signOffSteps: [] },
+  currency: "USD",
+});
+
 // Include an adversarial company-B row in the shared fixture as well as in its
 // dedicated fixture, so the shared RLS check has a foreign row to hide.
 const sharedRows: TestRow[] = [
@@ -58,9 +65,11 @@ function rlsClient(rows: TestRow[]) {
         }
         return { rows: visible, rowCount: visible.length };
       }
-      if (/^\s*select\s+1\s+from\s+customers/i.test(sql)) {
-        const visible = rows.some((row) => row.org_id === currentTenant && row.customer_id === String(values[1]));
-        return { rows: visible ? [{ "?column?": 1 }] : [], rowCount: visible ? 1 : 0 };
+      if (/^\s*select\s+1\s+from\s+customers/i.test(sql) || /^\s*select\s+customer_name\s+from\s+customers/i.test(sql)) {
+        const visible = rows.find((row) => row.org_id === currentTenant && row.customer_id === String(values[1]));
+        return visible
+          ? { rows: [{ customer_name: visible.customer_name }], rowCount: 1 }
+          : { rows: [], rowCount: 0 };
       }
       return { rows: [], rowCount: 0 };
     },
@@ -91,7 +100,7 @@ async function callMcp(
   method: string,
   params: Record<string, unknown> = {},
   tenant: TenantContext = companyA,
-  playbookLoader?: CompanyPlaybookLoader,
+  playbookLoader: CompanyPlaybookLoader = staticPlaybookLoader,
 ) {
   const handler = makeMcpHandler(tenant, playbookLoader);
   const response = await handler.fetch(new Request("http://localhost/mcp", {
@@ -315,8 +324,13 @@ describe("Step 15 cross-tenant matrix", () => {
       },
       get_import_status: { importId: "11111111-1111-4111-8111-111111111111" },
       start_sales_report: { year: 2025 },
+      generate_sales_report: { year: 2025 },
       get_report_status: { runId: "11111111-1111-4111-8111-111111111111" },
       approve_report: { runId: "11111111-1111-4111-8111-111111111111" },
+      list_recent_events: {},
+      list_event_subscriptions: {},
+      subscribe_to_events: { eventType: "order.created", deliveryMode: "poll" },
+      unsubscribe_from_events: { subscriptionId: "11111111-1111-4111-8111-111111111111" },
     };
     expect(Object.keys(toolInputSchemas).sort()).toEqual(Object.keys(validInputs).sort());
     for (const [toolName, schema] of Object.entries(toolInputSchemas)) {
@@ -381,6 +395,7 @@ describe("Step 15 cross-tenant matrix", () => {
       "ui://stockroom/orders-table.html",
       "ui://stockroom/sales-chart.html",
       "ui://stockroom/order-form.html",
+      "ui://stockroom/task-status.html",
     ]);
     const listed = await callMcp("tools/list");
     const expected = [
