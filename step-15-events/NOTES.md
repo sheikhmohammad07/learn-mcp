@@ -33,3 +33,22 @@ Because the outbox write is in the same transaction as the business change, a ro
 - *One Durable Object per company (named from the company ID):* one place to enumerate and fan out to every member's subscription, and easy to answer "who in this company wants this event?". But it becomes a single hot object shared by every member of the company (all subscription reads/writes/acks serialize through it), and it holds every member's subscription state.
 
 **Decision (implemented):** split the two concerns. The per-user `UserState` Durable Object keeps the user's own subscription copy and last-acked cursor (private, atomic per user, matches the step-11 model). The `event_subscriptions` table in Neon is the company-wide fanout index the queue worker can enumerate (`WHERE org_id = $1 AND active = true AND event_type = ANY(...)`), because SQL can list rows but DOs cannot be listed. The worker re-checks membership at delivery time, so the table is an index, not an authority grant. `list_recent_events` remains the fallback delivery surface for clients without push/webhook delivery.
+
+## How an event leads the model to act (example flow)
+
+Events are small facts, not commands. The server records them; the model (or a webhook receiver) decides what to do next by calling normal, tenant-scoped tools.
+
+**Example: `sales.threshold_reached` -> start a report task and show its widget**
+
+1. A user creates an order (`create_order` / `submit_draft` / bulk import). The order and an `order.created` outbox row commit in the same transaction. If that order pushes the month's total over `company_settings.salesThreshold`, the same transaction also records a one-time `sales.threshold_reached` event (month, total, threshold, currency, triggerOrderId).
+2. After commit, the server queues the event IDs. The events queue publishes to active subscribers (or a client catches up later with `list_recent_events`).
+3. The model reads the event (push/webhook delivery, or by polling `list_recent_events`) and sees `sales.threshold_reached` for 2026-12 with total 12,500.00 over the 10,000.00 USD threshold.
+4. The model reacts by starting durable work: it calls `generate_sales_report` for the relevant period. The tool returns a task/run handle immediately and renders the `task-status` widget (`ui://stockroom/task-status.html`) so the user can watch progress.
+5. The model follows up with `tasks/get` / `get_report_status` and, when an admin is ready, `approve_report` — each step is a normal tool call, re-checked against current membership/role.
+
+**Example: `order.created` -> show context in a widget**
+
+1. `list_recent_events` returns a new `order.created` (orderId, customer, total).
+2. The model calls `list_orders` (filtered) or opens the `orders-table` / `sales-chart` widget to show the updated picture; it does not trust the event payload as the full record, it uses the ID to fetch the scoped data.
+
+In both cases the event carries only IDs/small facts, the follow-up action is an explicit tool call, and every read/write stays inside the same authenticated company.
