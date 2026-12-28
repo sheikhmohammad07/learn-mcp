@@ -1,6 +1,6 @@
 import { env } from "cloudflare:workers";
 import { createMcpHandler, type StatelessMcpHandler } from "agents/mcp/server";
-import { McpServer } from "@modelcontextprotocol/server";
+import { McpServer, requireScopes } from "@modelcontextprotocol/server";
 import { registerAppResource, registerAppTool, RESOURCE_MIME_TYPE } from "@modelcontextprotocol/ext-apps/server";
 import { z } from "zod";
 import { requireMcpAuth } from "@better-auth/mcp";
@@ -82,6 +82,59 @@ const widgetUris = {
 function errorResult(message: string) {
   return { isError: true, content: [{ type: "text" as const, text: message }] };
 }
+
+/**
+ * Per-tool OAuth scopes (defense in depth). requireMcpAuth checks the base
+ * mcp:tools scope, issuer, audience (this server), and expiry at the /mcp edge.
+ * requireScopes (MCP SDK v2) then checks the tool-specific scope on the verified
+ * authInfo. It does NOT authenticate, does NOT check issuer/audience/expiry, and
+ * does NOT check tenant membership or roles — those are enforced in the database
+ * by resolveTenantContext/assertCompanyAdmin and live role checks.
+ */
+const TOOL_SCOPES = {
+  read: ["stockroom:read"],
+  write: ["stockroom:write"],
+  admin: ["stockroom:admin"],
+} as const;
+
+const READ_SCOPE = { scopeChallenge: requireScopes(...TOOL_SCOPES.read) };
+const WRITE_SCOPE = { scopeChallenge: requireScopes(...TOOL_SCOPES.write) };
+const ADMIN_SCOPE = { scopeChallenge: requireScopes(...TOOL_SCOPES.admin) };
+
+const toolScopeByName: Record<string, { scopeChallenge: ReturnType<typeof requireScopes> }> = {
+  describe_schema: READ_SCOPE,
+  answer_business_question: READ_SCOPE,
+  compare_designs: READ_SCOPE,
+  search_sales_policy: READ_SCOPE,
+  find_products: READ_SCOPE,
+  get_sales_summary: READ_SCOPE,
+  list_orders: READ_SCOPE,
+  view_draft: READ_SCOPE,
+  open_order_form: READ_SCOPE,
+  search_order_options: READ_SCOPE,
+  list_recent_events: READ_SCOPE,
+  list_event_subscriptions: READ_SCOPE,
+  get_import_status: READ_SCOPE,
+  get_report_status: READ_SCOPE,
+  get_company_settings: READ_SCOPE,
+  list_company_members: READ_SCOPE,
+  list_my_companies: READ_SCOPE,
+  add_policy_document: WRITE_SCOPE,
+  add_to_draft: WRITE_SCOPE,
+  clear_draft: WRITE_SCOPE,
+  submit_draft: WRITE_SCOPE,
+  create_order: WRITE_SCOPE,
+  bulk_import_orders: WRITE_SCOPE,
+  start_sales_report: WRITE_SCOPE,
+  generate_sales_report: WRITE_SCOPE,
+  subscribe_to_events: WRITE_SCOPE,
+  unsubscribe_from_events: WRITE_SCOPE,
+  update_company_settings: ADMIN_SCOPE,
+  update_company_playbook: ADMIN_SCOPE,
+  invite_member: ADMIN_SCOPE,
+  remove_member: ADMIN_SCOPE,
+  approve_report: ADMIN_SCOPE,
+};
 
 function formatSchema(schema: { columns: Record<string, unknown>[]; constraints: Record<string, unknown>[] }): string {
   const tables = new Map<string, string[]>();
@@ -326,6 +379,7 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
   server.registerTool(
     "describe_schema",
     {
+      ...READ_SCOPE,
       title: "Describe the sales schema",
       description: "Show the shared sales tables, columns, and key constraints used by the signed-in company's sales data. Use this to explain the schema; it returns metadata only, never business rows.",
       inputSchema: toolInputSchemas.describe_schema,
@@ -348,6 +402,7 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
   server.registerTool(
     "answer_business_question",
     {
+      ...READ_SCOPE,
       title: "Answer a sales question",
       description: "Answer one named sales question using a reviewed, parameterized query for the signed-in company. Choose a question from the list; arbitrary SQL is never accepted.",
       inputSchema: toolInputSchemas.answer_business_question,
@@ -370,6 +425,7 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
   server.registerTool(
     "compare_designs",
     {
+      ...READ_SCOPE,
       title: "Compare flat and normalized sales",
       description: "Run one named sales question against the original flat import and the normalized tables for the signed-in company and a calendar year. Use this to check whether normalization preserved the answer; inspect the returned differences and anomalies when the two results disagree. Arbitrary SQL is never accepted.",
       inputSchema: toolInputSchemas.compare_designs,
@@ -399,6 +455,7 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
   registerAppTool(server,
     "list_orders",
     {
+      ...READ_SCOPE,
       title: "List company orders",
       description: "Return one page of existing orders for the signed-in company, optionally filtered by date, customer, or product; dates use an inclusive fromDate and exclusive toDate. The paginated orders table shows each order and pageRevenue, the total for this page only, in the company's configured currency. pageSize defaults to 25 and cannot exceed 100; when hasMore is true, pass nextCursor with the same filters to continue.",
       inputSchema: toolInputSchemas.list_orders,
@@ -432,6 +489,7 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
   registerAppTool(server,
     "get_sales_summary",
     {
+      ...READ_SCOPE,
       title: "Summarize company sales",
       description: "Return the signed-in company's sales totals grouped by month, product, or customer over [fromDate, toDate). The end date is exclusive; each grouping returns at most 100 rows. Revenue is reported in the company's configured currency; no currency conversion is applied. Results display as a sales chart.",
       inputSchema: toolInputSchemas.get_sales_summary,
@@ -456,6 +514,7 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
   server.registerTool(
     "search_sales_policy",
     {
+      ...READ_SCOPE,
       title: "Search sales policies",
       description: "Search the signed-in company's sales policies by meaning and return the three closest passages with their document, line and similarity. When abstained is true, no passage was close enough: tell the user plainly that the company's policies do not cover the question, and do not guess. Cite the document and line of every passage you use.",
       inputSchema: toolInputSchemas.search_sales_policy,
@@ -497,6 +556,7 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
   server.registerTool(
     "find_products",
     {
+      ...READ_SCOPE,
       title: "Find products by meaning",
       description: "Find products in the signed-in company's catalog by searching both by meaning, against each product's description, and by words, against SKU and name, then merging the two lists. matchedBy says which search found each product: \"both\", \"meaning\" or \"words\"; a code such as P-102 is only matched exactly by words. Returns SKU, name, price, category and similarity. Mention the SKU or name of every product you recommend; when matches is empty, say that nothing in the catalog matches.",
       inputSchema: toolInputSchemas.find_products,
@@ -540,6 +600,7 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
   server.registerTool(
     "add_policy_document",
     {
+      ...WRITE_SCOPE,
       title: "Add or replace a sales policy document",
       description: "Add a sales policy document to the signed-in company, or replace the previous version of that document. Available only to company admins. The content must start with a '# Title' line and then numbered rules such as '1. ...'; each rule becomes one searchable passage, and the document is limited to 20,000 characters. Every passage is embedded so search by meaning can cite its document and line. Replacing a document deletes its old passages and keeps the returned version number.",
       inputSchema: toolInputSchemas.add_policy_document,
@@ -589,6 +650,7 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
   server.registerTool(
     "create_order",
     {
+      ...WRITE_SCOPE,
       title: "Create a company order",
       description: "Write a new order for the signed-in company. Use this directly only when the user has explicitly provided or confirmed the customer, product IDs, quantities, and request to create the order. When the user wants to search or choose records, use open_order_form so they can review and submit the order themselves. Product prices are read from the current catalog; the order and all lines commit together or not at all.",
       inputSchema: toolInputSchemas.create_order,
@@ -622,6 +684,7 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
   server.registerTool(
     "add_to_draft",
     {
+      ...WRITE_SCOPE,
       title: "Add items to the draft order",
       description: "Add one or more products to the signed-in user's draft order. A draft is built over several calls and is not a real order until submit_draft succeeds. Each call must name the same customer already on the draft; a product already in the draft has its quantity increased. The draft is private to this user in this company, survives between messages, and expires after 24 hours without a change. Use view_draft to review it or clear_draft to discard it.",
       inputSchema: toolInputSchemas.add_to_draft,
@@ -651,6 +714,7 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
   server.registerTool(
     "view_draft",
     {
+      ...READ_SCOPE,
       title: "View the draft order",
       description: "Show the signed-in user's current draft order: customer ID, optional order date, product IDs with quantities, and when it was last changed. Read-only; it does not submit the order and does not count toward write limits.",
       inputSchema: toolInputSchemas.view_draft,
@@ -673,6 +737,7 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
   server.registerTool(
     "clear_draft",
     {
+      ...WRITE_SCOPE,
       title: "Clear the draft order",
       description: "Discard the signed-in user's draft order without creating anything in the database. Refused while a submit is already in progress. Submitted orders are not affected.",
       inputSchema: toolInputSchemas.clear_draft,
@@ -698,6 +763,7 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
   server.registerTool(
     "submit_draft",
     {
+      ...WRITE_SCOPE,
       title: "Submit the draft order",
       description: "Create a real order in the signed-in company's database from the user's draft order. Prices come from the current catalog and the whole order commits or not at all. The draft is cleared only after the order is saved; if saving fails the draft stays so the user can fix it. Requires a draft built with add_to_draft.",
       inputSchema: toolInputSchemas.submit_draft,
@@ -738,6 +804,7 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
   server.registerTool(
     "bulk_import_orders",
     {
+      ...WRITE_SCOPE,
       title: "Bulk import company orders",
       description: `Queue a CSV of orders to import in the background for the signed-in company. The CSV must start with the header order_date,customer_email,product_sku,quantity (columns in any order), have at most 1,000 data rows and 100,000 characters, and use ISO dates (YYYY-MM-DD), existing customer emails and product SKUs, and whole-number quantities from 1 to 10,000. This tool validates the file shape, records the import, queues batches of ${IMPORT_BATCH_SIZE} rows, and returns an import ID straight away without waiting for orders to be written. Rows that are invalid or do not match a customer or product are recorded as failed rows and reported by get_import_status. Row numbers count data rows after the header, so the first data row is row 1.`,
       inputSchema: toolInputSchemas.bulk_import_orders,
@@ -812,6 +879,7 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
   server.registerTool(
     "get_import_status",
     {
+      ...READ_SCOPE,
       title: "Get order import status",
       description: `Report the progress of an order import started by the signed-in user in the signed-in company: total rows, rows done, rows failed, rows pending, whether it is finished, and up to ${MAX_FAILURES_SHOWN} failed rows with their row numbers and reasons. Call it after bulk_import_orders until finished is true. Only imports started by this user are visible; another user's or another company's import ID is reported as not found.`,
       inputSchema: toolInputSchemas.get_import_status,
@@ -850,6 +918,7 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
   server.registerTool(
     "start_sales_report",
     {
+      ...WRITE_SCOPE,
       title: "Start a sales report",
       description: "Start a durable monthly sales report for the signed-in company. This queues a Workflow that reads orders by page, computes totals, and waits for manager approval before publishing. It returns a run ID right away; call get_report_status with that run ID to follow progress, and approve_report when an admin is ready to publish.",
       inputSchema: toolInputSchemas.start_sales_report,
@@ -879,6 +948,7 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
   registerAppTool(server,
     "generate_sales_report",
     {
+      ...WRITE_SCOPE,
       title: "Generate a sales report (task)",
       description: "Start a durable sales report as a tracked task and return a task handle right away. The Workflow reads orders, computes totals, may ask for confirmation on large ranges, and waits for manager approval before publishing. Use tasks/get (or get_report_status) to follow progress; clients without Tasks support should use start_sales_report.",
       inputSchema: toolInputSchemas.generate_sales_report,
@@ -909,6 +979,7 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
   registerAppTool(server,
     "get_report_status",
     {
+      ...READ_SCOPE,
       title: "Get sales report status",
       description: "Read the current status of a sales report started for the signed-in company. Returns the report status, the current step, and the short summary when it is ready. Only reports that belong to this company are visible; another company's run ID is reported as not found.",
       inputSchema: toolInputSchemas.get_report_status,
@@ -936,6 +1007,7 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
   server.registerTool(
     "approve_report",
     {
+      ...ADMIN_SCOPE,
       title: "Approve a sales report",
       description: "Approve a sales report that is waiting for manager approval. Only a company admin may approve, and the report must belong to the signed-in company. Approval sends an event to the Workflow; the Workflow re-checks the approver's and starter's current authority before publishing and may refuse the report if that authority was removed.",
       inputSchema: toolInputSchemas.approve_report,
@@ -962,6 +1034,7 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
   registerAppTool(server,
     "open_order_form",
     {
+      ...READ_SCOPE,
       title: "Open an order form",
       description: "Use this tool when the user wants to prepare a new order, choose a customer or products from searchable lists, or review order details in a form. It opens the order-entry widget and makes no changes; the user must submit the form explicitly. For an already specified and confirmed order, create_order can be called directly.",
       inputSchema: toolInputSchemas.open_order_form,
@@ -978,6 +1051,7 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
   registerAppTool(server,
     "search_order_options",
     {
+      ...READ_SCOPE,
       title: "Search order form choices",
       description: "Search customers or products for the interactive order form. Available only to the app; results belong to the signed-in company.",
       inputSchema: toolInputSchemas.search_order_options,
@@ -1012,6 +1086,7 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
   server.registerTool(
     "list_company_members",
     {
+      ...READ_SCOPE,
       title: "List company members",
       description: "List members of the signed-in company from the auth database. Available only to company admins.",
       inputSchema: toolInputSchemas.list_company_members,
@@ -1034,6 +1109,7 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
   server.registerTool(
     "list_my_companies",
     {
+      ...READ_SCOPE,
       title: "List my companies",
       description: "List the companies where the signed-in user is a member and identify this token's company. A token speaks for one company for its whole life; reconnect and choose another company to work there.",
       inputSchema: toolInputSchemas.list_my_companies,
@@ -1060,6 +1136,7 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
   server.registerTool(
     "get_company_settings",
     {
+      ...READ_SCOPE,
       title: "Get company settings",
       description: "Read the signed-in company's currency, fiscal year start month, and sales alert threshold.",
       inputSchema: toolInputSchemas.get_company_settings,
@@ -1082,6 +1159,7 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
   server.registerTool(
     "update_company_settings",
     {
+      ...ADMIN_SCOPE,
       title: "Update company settings",
       description: "Update the signed-in company's currency, fiscal year start month, and sales alert threshold. Available only to company admins.",
       inputSchema: toolInputSchemas.update_company_settings,
@@ -1112,6 +1190,7 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
   server.registerTool(
     "update_company_playbook",
     {
+      ...ADMIN_SCOPE,
       title: "Update the company playbook",
       description: "Set the signed-in company's monthly sales target, product terms, and sign-off steps. Available only to company admins. These values are served as reference data in the company's private skill; they do not grant permissions or override server rules.",
       inputSchema: toolInputSchemas.update_company_playbook,
@@ -1137,6 +1216,7 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
   server.registerTool(
     "invite_member",
     {
+      ...ADMIN_SCOPE,
       title: "Invite a company member",
       description: "Create a member invitation for the signed-in company. Available only to company admins. No email is sent; share the returned acceptance link. The invitee must sign in with a verified email that matches the invitation.",
       inputSchema: toolInputSchemas.invite_member,
@@ -1179,6 +1259,7 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
   server.registerTool(
     "remove_member",
     {
+      ...ADMIN_SCOPE,
       title: "Remove a company member",
       description: "Remove the named email from the signed-in company. Available only to company admins. A removed member's next MCP call is rejected after membership is rechecked.",
       inputSchema: toolInputSchemas.remove_member,
@@ -1204,6 +1285,7 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
   server.registerTool(
     "list_recent_events",
     {
+      ...READ_SCOPE,
       title: "List recent company events",
       description: "Read the newest events recorded for the signed-in company: order.created when an order commits and sales.threshold_reached when a month's sales first cross the company threshold, newest first. This is the delivery surface for clients without the MCP Events extension and the way to catch up after a disconnect. An event carries IDs and small facts only, so call list_orders or get_sales_summary for the full records behind it.",
       inputSchema: toolInputSchemas.list_recent_events,
@@ -1239,6 +1321,7 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
   server.registerTool(
     "list_event_subscriptions",
     {
+      ...READ_SCOPE,
       title: "List event subscriptions",
       description: "Show the signed-in user's own event subscriptions for the signed-in company: which event type, which delivery mode, the endpoint for webhook mode, whether it is still active, and the last event this user acked. Another user's and another company's subscriptions are never visible.",
       inputSchema: toolInputSchemas.list_event_subscriptions,
@@ -1275,6 +1358,7 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
   server.registerTool(
     "subscribe_to_events",
     {
+      ...WRITE_SCOPE,
       title: "Subscribe to company events",
       description: "Create or reactivate one event subscription for the signed-in user in the signed-in company. poll mode records the intent and is served by list_recent_events; webhook mode also needs webhookUrl, an https endpoint that accepts signed POST deliveries, and returns a signing secret exactly once, shown only on the call that creates the row; push mode is reserved for a client that holds a live connection. Subscribing does not replay old events unless you pass a cursor.",
       inputSchema: toolInputSchemas.subscribe_to_events,
@@ -1345,6 +1429,7 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
   server.registerTool(
     "unsubscribe_from_events",
     {
+      ...WRITE_SCOPE,
       title: "Unsubscribe from company events",
       description: "Deactivate one of the signed-in user's event subscriptions by the subscriptionId from subscribe_to_events or list_event_subscriptions. Deliveries to it stop immediately; a webhook endpoint is no longer called for later events.",
       inputSchema: toolInputSchemas.unsubscribe_from_events,

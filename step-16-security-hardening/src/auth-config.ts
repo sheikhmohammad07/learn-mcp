@@ -174,10 +174,10 @@ export function createAuth(settings: AuthSettings) {
       // Public MCP clients use bearer refresh tokens. Do not allow a rotated
       // token to be replayed during the plugin's default overlap window.
       refreshTokenReuseInterval: 0,
-      scopes: ["openid", "profile", "email", "offline_access", "mcp:tools"],
+      scopes: ["openid", "profile", "email", "offline_access", "mcp:tools", "stockroom:read", "stockroom:write", "stockroom:admin"],
       allowDynamicClientRegistration: true,
       allowUnauthenticatedClientRegistration: true,
-      clientRegistrationDefaultScopes: ["openid", "profile", "email", "offline_access", "mcp:tools"],
+      clientRegistrationDefaultScopes: ["openid", "profile", "email", "offline_access", "mcp:tools", "stockroom:read", "stockroom:write", "stockroom:admin"],
       postLogin: {
         page: "/select-company",
         shouldRedirect: async ({ session, isContinuation }) => {
