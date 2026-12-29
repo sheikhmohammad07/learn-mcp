@@ -22,6 +22,7 @@ export default defineConfig({
 			EMBEDDINGS: bindings.text("bge-m3"),
 			BETTER_AUTH_SECRET: bindings.secret(),
 			BETTER_AUTH_URL: bindings.secret(),
+			CONFIRMATION_SECRET: bindings.secret(),
 			AUTH_DB: bindings.d1({
 				name: "learn-mcp-step-16-auth",
 				id: "PASTE-step-16-AUTH-D1-ID",

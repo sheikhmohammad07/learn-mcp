@@ -3,6 +3,9 @@ BETTER_AUTH_URL=http://localhost:8787
 # Optional: HTTPS origins of company identity providers you trust, comma separated.
 # The server fetches an issuer URL an admin typed, so it only reads origins listed here.
 SSO_TRUSTED_IDP_ORIGINS=
+# HMAC key used to seal destructive-action confirmation state (requestState/confirmationToken).
+# Use a random value of at least 32 characters; keep it secret and rotate like other secrets.
+CONFIRMATION_SECRET=replace-with-a-random-secret-of-at-least-32-characters
 # Local-only Hyperdrive overrides: use Step 15 development branches and their
 # connector roles. Never put owner connection strings here.
 CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE=postgresql://stockroom_step_16_connector:password@step-16-dev-host/neondb?sslmode=require

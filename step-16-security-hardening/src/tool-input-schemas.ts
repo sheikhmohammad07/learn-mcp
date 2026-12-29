@@ -49,7 +49,7 @@ export const toolInputSchemas = {
   create_order: createOrderInputSchema,
   add_to_draft: addToDraftInputSchema,
   view_draft: z.object({}).strict(),
-  clear_draft: z.object({}).strict(),
+  clear_draft: z.object({ confirmationToken: z.string().min(1).max(4096).optional().describe("Sealed confirmation token returned by a previous call. Required only for the two-call confirmation fallback when elicitation is not available.") }).strict(),
   submit_draft: z.object({}).strict(),
   open_order_form: z.object({}).strict(),
   search_order_options: searchOrderOptionsInputSchema,
@@ -63,7 +63,7 @@ export const toolInputSchemas = {
   }).strict(),
   update_company_playbook: companyPlaybookSchema,
   invite_member: z.object({ email: z.email().max(320) }).strict(),
-  remove_member: z.object({ email: z.email().max(320) }).strict(),
+  remove_member: z.object({ email: z.email().max(320), confirmationToken: z.string().min(1).max(4096).optional().describe("Sealed confirmation token returned by a previous call. Required only for the two-call confirmation fallback when elicitation is not available.") }).strict(),
   search_sales_policy: z.object({
     query: z.string().trim().min(3).max(500)
       .describe("The user's question in their own words, for example \"Can a new customer get 20 percent off?\""),
@@ -79,8 +79,9 @@ export const toolInputSchemas = {
     title: z.string().trim().min(1).max(200).describe("The document title shown in search results."),
     content: z.string().min(1).max(20_000, "Keep the policy document to 20,000 characters or fewer; split a longer policy into separate documents.")
       .describe("The full policy document in Markdown: a '# Title' line followed by numbered rules like '1. ...'."),
+    confirmationToken: z.string().min(1).max(4096).optional().describe("Sealed confirmation token returned by a previous call. Required only for the two-call confirmation fallback when elicitation is not available."),
   }).strict(),
-  bulk_import_orders: bulkImportOrdersInputSchema,
+  bulk_import_orders: bulkImportOrdersInputSchema.extend({ confirmationToken: z.string().min(1).max(4096).optional().describe("Sealed confirmation token returned by a previous call. Required only for the two-call confirmation fallback when elicitation is not available.") }).strict(),
   get_import_status: getImportStatusInputSchema,
   start_sales_report: startSalesReportInputSchema,
   generate_sales_report: generateSalesReportInputSchema,
@@ -91,5 +92,5 @@ export const toolInputSchemas = {
   list_recent_events: listRecentEventsInputSchema,
   list_event_subscriptions: z.object({}).strict(),
   subscribe_to_events: subscribeToEventsInputSchema,
-  unsubscribe_from_events: unsubscribeFromEventsInputSchema,
+  unsubscribe_from_events: unsubscribeFromEventsInputSchema.extend({ confirmationToken: z.string().min(1).max(4096).optional().describe("Sealed confirmation token returned by a previous call. Required only for the two-call confirmation fallback when elicitation is not available.") }).strict(),
 };

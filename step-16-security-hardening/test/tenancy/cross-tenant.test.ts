@@ -130,7 +130,7 @@ async function callMcp(
     authInfo: {
       token: "tenancy-test-token",
       clientId: "tenancy-test",
-      scopes: ["mcp:tools"],
+      scopes: ["mcp:tools", "stockroom:read", "stockroom:write", "stockroom:admin"],
       resource: new URL("http://localhost/mcp"),
       extra: { props: tenant },
     },

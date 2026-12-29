@@ -10,14 +10,22 @@ export default defineConfig({
       // createEmbedder pick the deterministic offline embedder, so the AI
       // binding is never called.
       remoteBindings: false,
-      miniflare: { bindings: { EMBEDDINGS: "test" } },
+      miniflare: {
+        bindings: {
+          EMBEDDINGS: "test",
+          CONFIRMATION_SECRET: "test-confirmation-secret-at-least-32-characters-long",
+        },
+      },
     }),
   ],
   test: {
     include: ["test/**/*.test.ts"],
     exclude: ["test/**/*.dbtest.ts"],
-    // Each test file boots Workerd; serial isolates avoid runtime startup timeouts.
+    // Run files serially and reuse one Workerd isolate. Spawning 20 isolated
+    // workers keeps them all resident until teardown, which exhausts memory on
+    // small machines and makes workerd exit mid-shutdown.
     maxWorkers: 1,
+    isolate: false,
     // The first request in each file pays for bundling and starting the
     // Worker, which is slower than Vitest's 5s default.
     testTimeout: 20000,

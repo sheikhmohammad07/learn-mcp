@@ -56,7 +56,7 @@ async function rpc(tenantContext: TenantContext, method: string, params: Record<
     authInfo: {
       token: "user-state-test-token",
       clientId: "user-state-test",
-      scopes: ["mcp:tools"],
+      scopes: ["mcp:tools", "stockroom:read", "stockroom:write", "stockroom:admin"],
       resource: new URL("http://localhost/mcp"),
       extra: { props: tenantContext },
     },
@@ -213,7 +213,14 @@ describe("UserState draft tools through MCP", () => {
       expect(viewed.payload.result?.isError).not.toBe(true);
     }
 
-    const cleared = await callTool(tenantContext, "clear_draft");
+    // clear_draft is destructive: first call returns a confirmation challenge,
+    // and only a second call carrying the sealed token clears the draft.
+    const challenge = await callTool(tenantContext, "clear_draft");
+    expect(challenge.payload.result?.structuredContent?.confirmationRequired).toBe(true);
+    const confirmationToken = challenge.payload.result?.structuredContent?.confirmationToken as string;
+    expect(typeof confirmationToken).toBe("string");
+
+    const cleared = await callTool(tenantContext, "clear_draft", { confirmationToken });
     expect(cleared.payload.result?.structuredContent).toEqual({ cleared: true });
     const after = await callTool(tenantContext, "view_draft");
     expect(after.payload.result?.structuredContent).toEqual({ draft: null });

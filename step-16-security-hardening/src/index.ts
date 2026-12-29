@@ -3,6 +3,7 @@ import { createMcpHandler, type StatelessMcpHandler } from "agents/mcp/server";
 import { McpServer, requireScopes } from "@modelcontextprotocol/server";
 import { registerAppResource, registerAppTool, RESOURCE_MIME_TYPE } from "@modelcontextprotocol/ext-apps/server";
 import { z } from "zod";
+import { buildConfirmationInputRequired, confirmationTokenResult, hashArgs, mintConfirmation, pendingConfirmationError, readConfirmationResponse, supportsFormElicitation, verifyConfirmationToken } from "./confirmations";
 import { requireMcpAuth } from "@better-auth/mcp";
 import { auth, getOrganizationAdapter, issuer, resource } from "./auth";
 import { handleMcpCors } from "./mcp-cors";
@@ -222,6 +223,77 @@ function draftErrorResult(error: unknown) {
   }
   console.error("Draft order request failed.");
   return errorResult("The draft order could not be reached. Try again shortly.");
+}
+
+type ConfirmationExtra = {
+  mcpReq?: { inputResponses?: unknown; requestState?: () => unknown };
+};
+
+/**
+ * Destructive/irreversible tool gate (step 16). Returns null when the action is
+ * confirmed and may proceed. Otherwise returns either an MCP input_required
+ * (form elicitation, when the client supports it) or a two-call fallback that
+ * asks the client to resend with a sealed confirmationToken.
+ *
+ * The sealed state binds company + user + tool + canonical args + short expiry
+ * (HMAC, constant-time verify, via MCP SDK v2 createRequestStateCodec). It
+ * never asks for passwords, tokens, or payment details.
+ */
+async function requireDestructiveConfirmation(
+  tenant: TenantContext,
+  toolName: string,
+  args: Record<string, unknown>,
+  confirmationToken: string | undefined,
+  extra: unknown,
+  pending: { summary: string; confirmWord: string; confirmLabel: string },
+) {
+  const secret = env.CONFIRMATION_SECRET;
+  if (typeof secret !== "string" || secret.length < 32) {
+    throw new Error("CONFIRMATION_SECRET must be configured (at least 32 characters).");
+  }
+  const actionArgs = { ...args };
+  delete (actionArgs as Record<string, unknown>).confirmationToken;
+  const confirmationInput: { tool: string; args: Record<string, unknown>; summary: string; confirmWord: string; confirmLabel: string } = {
+    tool: toolName,
+    args: actionArgs,
+    summary: pending.summary,
+    confirmWord: pending.confirmWord,
+    confirmLabel: pending.confirmLabel,
+  };
+
+  // Two-call fallback retry: the client sent the sealed token back.
+  if (typeof confirmationToken === "string" && confirmationToken.length > 0) {
+    const verified = await verifyConfirmationToken(tenant, toolName, actionArgs, confirmationToken, secret);
+    if (!verified.ok) return pendingConfirmationError(verified.message);
+    return null;
+  }
+
+  // Stateless elicitation retry: the SDK lifts inputResponses/requestState into mcpReq.
+  const req = (extra as ConfirmationExtra | undefined)?.mcpReq;
+  const inputResponses = req?.inputResponses as Record<string, unknown> | undefined;
+  const rawState = typeof req?.requestState === "function" ? req.requestState() : undefined;
+  const stateToken = typeof rawState === "string" && rawState.length > 0 ? rawState : undefined;
+  const hasInputResponses = Boolean(inputResponses && typeof inputResponses === "object" && Object.keys(inputResponses).length > 0);
+
+  // Any retry carrying MRTR retry material must prove its sealed requestState;
+  // never fall through to a fresh call on a malformed or incomplete retry.
+  if (stateToken !== undefined || hasInputResponses) {
+    if (!stateToken) {
+      return pendingConfirmationError("Confirmation state is missing. Request the action again to get a new confirmation.");
+    }
+    const verified = await verifyConfirmationToken(tenant, toolName, actionArgs, stateToken, secret);
+    if (!verified.ok) return pendingConfirmationError(verified.message);
+    const answer = readConfirmationResponse(inputResponses, pending.confirmWord);
+    if (!answer.confirmed) return pendingConfirmationError(answer.message);
+    return null;
+  }
+
+  // First call: ask for confirmation.
+  const requestState = await mintConfirmation(tenant, confirmationInput, secret);
+  if (supportsFormElicitation(extra)) {
+    return buildConfirmationInputRequired(confirmationInput, requestState);
+  }
+  return confirmationTokenResult(pending.summary, requestState, pending.confirmLabel);
 }
 
 function formatDraft(draft: DraftView, label: string): string {
@@ -612,11 +684,24 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
       }),
       annotations: { title: "Add or replace a policy document", readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
     },
-    async ({ documentId, title, content }) => {
+    async ({ documentId, title, content, confirmationToken }, extra) => {
       try {
         const limited = await enforceWriteRateLimit(tenant);
         if (limited) return limited;
         requireCompanyAdmin(tenant);
+        const confirmation = await requireDestructiveConfirmation(
+          tenant,
+          "add_policy_document",
+          { documentId, title, content },
+          confirmationToken,
+          extra,
+          {
+            summary: `Replace policy document "${documentId}" ("${title}") with ${content.length} characters of new content, deleting its old passages and re-embedding the new rules. Old policy rules will no longer be searchable and this cannot be undone by this tool.`,
+            confirmWord: "REPLACE",
+            confirmLabel: 'the word "REPLACE"',
+          },
+        );
+        if (confirmation) return confirmation as never;
         // Normalise line endings before splitting and storing so a cited line
         // number matches the stored document exactly. Embedding is a network
         // call, so it finishes before the tenant transaction opens.
@@ -744,10 +829,23 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
       outputSchema: z.object({ cleared: z.boolean() }),
       annotations: { title: "Clear the draft order", readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
     },
-    async () => {
+    async ({ confirmationToken }, extra) => {
       try {
         const limited = await enforceWriteRateLimit(tenant);
         if (limited) return limited;
+        const confirmation = await requireDestructiveConfirmation(
+          tenant,
+          "clear_draft",
+          {},
+          confirmationToken,
+          extra,
+          {
+            summary: "Discard your current draft order in this company without creating anything in the database. Submitted orders are not affected, but the draft itself cannot be recovered once cleared.",
+            confirmWord: "CLEAR",
+            confirmLabel: 'the word "CLEAR"',
+          },
+        );
+        if (confirmation) return confirmation as never;
         const result = await userStateStub(tenant).clearDraft();
         if (!result.ok) return errorResult(result.message);
         return {
@@ -816,7 +914,7 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
       }),
       annotations: { title: "Bulk import company orders", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     },
-    async ({ csv }) => {
+    async ({ csv, confirmationToken }, extra) => {
       try {
         const limited = await enforceWriteRateLimit(tenant);
         if (limited) return limited;
@@ -831,6 +929,20 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
           if (error instanceof ImportValidationError) return errorResult(error.message);
           throw error;
         }
+
+        const confirmation = await requireDestructiveConfirmation(
+          tenant,
+          "bulk_import_orders",
+          { csv },
+          confirmationToken,
+          extra,
+          {
+            summary: `Queue ${parsed.rows.length} order row${parsed.rows.length === 1 ? "" : "s"} from your CSV to be imported as real orders in the background (in up to ${Math.ceil(parsed.rows.length / IMPORT_BATCH_SIZE)} batch(es)). Once queued, imported orders are real records and cannot be recalled by this tool.`,
+            confirmWord: "IMPORT",
+            confirmLabel: 'the word "IMPORT"',
+          },
+        );
+        if (confirmation) return confirmation as never;
 
         const importId = crypto.randomUUID();
         const envelope = createTenantEnvelope(tenant, crypto.randomUUID());
@@ -1266,10 +1378,24 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
       outputSchema: z.object({ email: z.email(), removed: z.literal(true) }),
       annotations: { title: "Remove company member", readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     },
-    async ({ email }) => {
+    async ({ email, confirmationToken }, extra) => {
       try {
         const limited = await enforceWriteRateLimit(tenant);
         if (limited) return limited;
+        requireCompanyAdmin(tenant);
+        const confirmation = await requireDestructiveConfirmation(
+          tenant,
+          "remove_member",
+          { email },
+          confirmationToken,
+          extra,
+          {
+            summary: `Remove ${email} from your company immediately. Their membership ends and their next MCP call to this company is denied after membership recheck. Only an invitation can restore their access.`,
+            confirmWord: "REMOVE",
+            confirmLabel: 'the word "REMOVE"',
+          },
+        );
+        if (confirmation) return confirmation as never;
         const adapter = await getOrganizationAdapter();
         const result = await removeCompanyMember(adapter as unknown as OrganizationManagementAdapter, tenant, email);
         return {
@@ -1436,10 +1562,23 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
       outputSchema: z.object({ subscriptionId: z.string(), removed: z.boolean() }),
       annotations: { title: "Unsubscribe from company events", readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     },
-    async ({ subscriptionId }) => {
+    async ({ subscriptionId, confirmationToken }, extra) => {
       try {
         const limited = await enforceWriteRateLimit(tenant);
         if (limited) return limited;
+        const confirmation = await requireDestructiveConfirmation(
+          tenant,
+          "unsubscribe_from_events",
+          { subscriptionId },
+          confirmationToken,
+          extra,
+          {
+            summary: `Deactivate event subscription ${subscriptionId} immediately. Future events for this subscription stop being delivered and you will need to subscribe again to resume them.`,
+            confirmWord: "UNSUBSCRIBE",
+            confirmLabel: 'the word "UNSUBSCRIBE"',
+          },
+        );
+        if (confirmation) return confirmation as never;
         const removed = await withTenantDatabase(tenant, env, (client) =>
           removeEventSubscription(client, tenant.orgId, tenant.userId, subscriptionId));
         if (!removed) {
