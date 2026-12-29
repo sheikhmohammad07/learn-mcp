@@ -1,6 +1,17 @@
 import type { Client } from "pg";
 import { z } from "zod";
 import { recordOrderCreated, type EventSource } from "./events";
+import {
+  CONTROL_CHARS_MESSAGE,
+  MAX_DATE_SPAN_DAYS,
+  MAX_DATE_SPAN_MESSAGE,
+  MAX_INT4,
+  businessDateSchema,
+  dateSpanDays,
+  hasNoControlChars,
+  isBusinessDate,
+  isRealCalendarDate,
+} from "./input-primitives";
 
 export type OrderFilters = {
   fromDate?: string;
@@ -25,7 +36,7 @@ type OrderOptionCursorPayload = {
 
 export const searchOrderOptionsInputSchema = z.object({
   kind: z.enum(["customer", "product"]),
-  query: z.string().trim().min(2).max(100),
+  query: z.string().trim().min(2).max(100).refine(hasNoControlChars, CONTROL_CHARS_MESSAGE),
   pageSize: z.number().int().min(1).max(50).default(20),
   cursor: z.string().min(1).max(512).optional(),
 }).strict();
@@ -50,8 +61,9 @@ function decodeCursor(cursor: string, filters: OrderFilters): CursorPayload {
     const base64 = cursor.replace(/-/g, "+").replace(/_/g, "/");
     const payload = JSON.parse(atob(base64.padEnd(Math.ceil(base64.length / 4) * 4, "="))) as Partial<CursorPayload>;
     if (
-      typeof payload.orderDate !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(payload.orderDate) ||
-      typeof payload.orderId !== "string" || !/^\d+$/.test(payload.orderId) ||
+      typeof payload.orderDate !== "string" || !isRealCalendarDate(payload.orderDate) ||
+      typeof payload.orderId !== "string" || !/^[1-9]\d{0,9}$/.test(payload.orderId)
+        || Number(payload.orderId) > MAX_INT4 ||
       payload.filters !== normalizedFilters(filters)
     ) throw new Error("invalid cursor");
     return payload as CursorPayload;
@@ -145,6 +157,25 @@ export async function searchOrderOptions(
 }
 
 export async function listOrders(client: Client, orgId: string, filters: OrderFilters) {
+  // Validate here as well as in the tool schema so direct callers cannot send
+  // values that would fail Postgres `::bigint` or `::date` casts.
+  for (const id of [filters.customerId, filters.productId]) {
+    if (id !== undefined && !postgresBigintId.safeParse(id).success) {
+      throw new RangeError("customerId and productId must be positive PostgreSQL bigint IDs.");
+    }
+  }
+  for (const date of [filters.fromDate, filters.toDate]) {
+    if (date !== undefined && !isBusinessDate(date)) {
+      throw new RangeError("Use real fromDate/toDate values between 1900-01-01 and 2100-12-31.");
+    }
+  }
+  if (filters.fromDate && filters.toDate) {
+    if (filters.fromDate >= filters.toDate) throw new RangeError("toDate must be later than fromDate.");
+    if (dateSpanDays(filters.fromDate, filters.toDate) > MAX_DATE_SPAN_DAYS) {
+      throw new RangeError(MAX_DATE_SPAN_MESSAGE);
+    }
+  }
+
   const values: unknown[] = [orgId];
   const clauses = ["o.org_id = $1"];
   const add = (value: unknown) => {
@@ -201,6 +232,12 @@ export async function getSalesSummary(
   toDate: string,
   groupBy: SalesGroup,
 ) {
+  if (!isBusinessDate(fromDate) || !isBusinessDate(toDate) || fromDate >= toDate) {
+    throw new RangeError("Use real dates between 1900-01-01 and 2100-12-31 with toDate later than fromDate.");
+  }
+  if (dateSpanDays(fromDate, toDate) > MAX_DATE_SPAN_DAYS) {
+    throw new RangeError(MAX_DATE_SPAN_MESSAGE);
+  }
   if (groupBy === "month") {
     return runBusinessQuestion(client, orgId, "monthly_revenue", fromDate, toDate);
   }
@@ -249,7 +286,7 @@ export const orderItemsSchema = z.array(orderItemSchema)
 
 export const createOrderInputSchema = z.object({
   customerId: postgresBigintId.describe("The signed-in company's customer ID"),
-  orderDate: z.iso.date().optional().describe("Order date in YYYY-MM-DD format; defaults to today"),
+  orderDate: businessDateSchema.optional().describe("Order date in YYYY-MM-DD format (1900 to 2100); defaults to today"),
   items: orderItemsSchema,
 }).strict();
 

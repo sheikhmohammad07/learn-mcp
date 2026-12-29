@@ -282,8 +282,21 @@ export function createFakeEventDatabase(
         entry.orgId === orgId && entry.userId === userId && entry.eventType === eventType &&
         entry.deliveryMode === deliveryMode && (entry.webhookUrl ?? "") === endpointKey);
       return found
-        ? { rows: [{ subscription_id: found.subscriptionId }], rowCount: 1 }
+        ? { rows: [{ subscription_id: found.subscriptionId, active: found.active }], rowCount: 1 }
         : { rows: [], rowCount: 0 };
+    }
+
+    if (
+      sql.includes("FROM public.event_subscriptions") &&
+      sql.includes("FOR UPDATE") &&
+      sql.includes("active = true") &&
+      !sql.includes("endpoint_key = $5")
+    ) {
+      const [orgId, userId] = values as [string, string];
+      const rows = [...state.subscriptions.values()]
+        .filter((entry) => entry.orgId === orgId && entry.userId === userId && entry.active)
+        .map((entry) => ({ subscription_id: entry.subscriptionId }));
+      return { rows, rowCount: rows.length };
     }
 
     if (sql.includes("INSERT INTO public.event_subscriptions")) {

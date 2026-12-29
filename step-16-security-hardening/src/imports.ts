@@ -2,6 +2,7 @@ import type { Client } from "pg";
 import { z } from "zod";
 import type { TenantEnvelope } from "./tenant";
 import { recordOrderCreated } from "./events";
+import { hasNoControlChars } from "./input-primitives";
 
 export const MAX_CSV_CHARS = 100_000;
 export const MAX_IMPORT_ROWS = 1_000;
@@ -62,7 +63,7 @@ const importRowFieldsSchema = z.object({
 
 export const importBatchMessageSchema = z.object({
   importId: z.uuid(),
-  batchNumber: z.number().int().min(1).max(MAX_IMPORT_ROWS),
+  batchNumber: z.number().int().min(1).max(Math.ceil(MAX_IMPORT_ROWS / IMPORT_BATCH_SIZE)),
   rows: z.array(z.object({
     rowNumber: z.number().int().min(1).max(MAX_IMPORT_ROWS),
     fields: importRowFieldsSchema,
@@ -218,8 +219,14 @@ export function parseOrdersCsv(csv: string): { rows: ImportRowInput[] } {
     || new Set(header).size !== header.length
     || !CSV_HEADER.every((column) => header.includes(column))
   ) {
+    // Bound the echoed header so a crafted file cannot stuff 100 KB into an
+    // error message, log line, or tool result.
+    const shownHeader = headerRecord.slice(0, CSV_HEADER.length + 2)
+      .map((cell) => (cell.length > 40 ? `${cell.slice(0, 40)}...` : cell))
+      .join(",");
+    const moreSuffix = headerRecord.length > CSV_HEADER.length + 2 ? ", ..." : "";
     throw new ImportValidationError(
-      `The CSV header must be exactly: ${CSV_HEADER.join(",")}. Found: ${headerRecord.join(",") || "(empty)"}.`,
+      `The CSV header must be exactly: ${CSV_HEADER.join(",")}. Found: ${shownHeader || "(empty)"}${moreSuffix}.`,
     );
   }
 
@@ -298,10 +305,12 @@ export function validateImportRow(fields: ImportRowFields): { ok: true; row: Val
 
   const customerEmail = fields.customerEmail.trim().toLowerCase();
   if (!customerEmail) issues.push("customer_email is required.");
+  else if (!hasNoControlChars(customerEmail)) issues.push("customer_email must not contain control characters.");
   else if (!emailSchema.safeParse(customerEmail).success) issues.push("customer_email must be a valid email address.");
 
   const productSku = fields.productSku.trim();
   if (!productSku) issues.push("product_sku is required.");
+  else if (!hasNoControlChars(productSku)) issues.push("product_sku must not contain control characters.");
   else if (productSku.length > 100) issues.push("product_sku is too long.");
 
   const quantityText = fields.quantity.trim();

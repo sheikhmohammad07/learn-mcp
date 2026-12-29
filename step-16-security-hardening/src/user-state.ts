@@ -2,6 +2,7 @@ import { DurableObject, env } from "cloudflare:workers";
 import { z } from "zod";
 import { deliveryModes, eventTypeNames, type DeliveryMode, type EventTypeName } from "./events";
 import { orderItemsSchema, postgresBigintId } from "./sales";
+import { businessDateSchema } from "./input-primitives";
 import { tenantObjectName, type TenantContext } from "./tenant";
 
 /** How many write-tool calls one user may make in a rolling minute. */
@@ -39,7 +40,7 @@ export type UpsertEventSubscriptionInput = {
 
 export const addToDraftInputSchema = z.object({
   customerId: postgresBigintId.describe("The signed-in company's customer ID for the draft order"),
-  orderDate: z.iso.date().optional().describe("Order date in YYYY-MM-DD format; defaults to today when submitted"),
+  orderDate: businessDateSchema.optional().describe("Order date in YYYY-MM-DD format; defaults to today when submitted"),
   items: orderItemsSchema,
 }).strict();
 

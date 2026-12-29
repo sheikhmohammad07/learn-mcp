@@ -3,6 +3,7 @@ import type { Client } from "pg";
 import {
   approveReportForTenant,
   buildReportStatusView,
+  cancelReportForTenant,
   formatReportStatusText,
   getReportStatusForTenant,
   publishReport,
@@ -144,6 +145,42 @@ describe("sales report tools", () => {
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.kind).toBe("forbidden");
     expect(sendEvent).not.toHaveBeenCalled();
+  });
+
+  it("refuses a task/report ID from another company and never reads workflow state", async () => {
+    const get = vi.fn();
+    const deps: ReportToolDeps = {
+      lookupRole: async () => "admin",
+      withDatabase: async (_tenant, _bindings, work) => work(fakeClient(null)),
+    };
+    const bindings = {
+      AUTH_DB: {} as D1Database,
+      HYPERDRIVE: { connectionString: "postgres://unused" },
+      SALES_REPORT_WORKFLOW: { create: vi.fn(), get },
+    } as unknown as ReportBindings;
+
+    const status = await getReportStatusForTenant(tenantB, runId, bindings, deps);
+    expect(status).toBeNull();
+    expect(get).not.toHaveBeenCalled();
+  });
+
+  it("cancels a task and terminates its Workflow run", async () => {
+    const terminate = vi.fn(async () => undefined);
+    const calls: string[] = [];
+    const deps: ReportToolDeps = {
+      lookupRole: async () => "admin",
+      withDatabase: async (_tenant, _bindings, work) => work(fakeClient(baseRecord({ status: "running" }), calls)),
+    };
+    const bindings = {
+      AUTH_DB: {} as D1Database,
+      HYPERDRIVE: { connectionString: "postgres://unused" },
+      SALES_REPORT_WORKFLOW: { create: vi.fn(), get: vi.fn(async () => ({ terminate, status: async () => ({ status: "running" }) })) },
+    } as unknown as ReportBindings;
+
+    const result = await cancelReportForTenant(tenantA, runId, bindings, deps, "Cancelled by the user.");
+    expect(result.ok).toBe(true);
+    expect(terminate).toHaveBeenCalledTimes(1);
+    expect(calls.some((sql) => sql.includes("status = 'cancelled'"))).toBe(true);
   });
 
   it("starts a report by creating the row then the workflow with the same run ID", async () => {

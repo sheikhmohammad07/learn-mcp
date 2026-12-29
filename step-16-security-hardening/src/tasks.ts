@@ -17,10 +17,14 @@ export const TASKS_CAPABILITY = {
   tasks: { cancel: {}, requests: { tools: { call: {} } } },
 } as const;
 
-const taskIdParams = z.object({ taskId: z.string().min(1) }).passthrough();
-const taskUpdateParams = z.object({
-  taskId: z.string().min(1),
-  inputResponses: z.record(z.string(), z.unknown()).optional(),
+const taskIdSchema = z.string()
+  .regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i, "taskId must be a report UUID.");
+export const taskIdParams = z.object({ taskId: taskIdSchema }).passthrough();
+export const taskUpdateParams = z.object({
+  taskId: taskIdSchema,
+  inputResponses: z.record(z.string().min(1).max(100), z.unknown())
+    .refine((entries) => Object.keys(entries).length <= 20, "Send at most 20 input response fields.")
+    .optional(),
 }).passthrough();
 
 function toIso(value: string | null | undefined): string {

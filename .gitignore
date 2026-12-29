@@ -1,6 +1,7 @@
 # Dependencies and build output
 node_modules/
 dist/
+.generated/
 coverage/
 *.log
 /step-09-generative-ui-mcp-apps/.generated/

@@ -1,5 +1,6 @@
 import type { Client } from "pg";
 import { z } from "zod";
+import { businessDateSchema } from "./input-primitives";
 import {
   createTenantEnvelope,
   lookupMemberRole,
@@ -52,7 +53,10 @@ export const startSalesReportInputSchema = z.object({
     .describe("Calendar year to report on; defaults to 2025, which contains the sample sales"),
 }).strict();
 
-export const reportMonthSchema = z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/, "Use YYYY-MM, for example 2025-01.");
+export const reportMonthSchema = z.string().regex(
+  /^(?:20\d{2}|2100)-(0[1-9]|1[0-2])$/,
+  "Use YYYY-MM between 2000-01 and 2100-12, for example 2025-01.",
+);
 
 export const generateSalesReportInputSchema = z.union([
   z.object({
@@ -166,8 +170,8 @@ export const salesReportWorkflowParamsSchema = z.object({
   }).strict(),
   reportId: z.uuid(),
   year: z.number().int().min(2000).max(2100),
-  periodStart: z.iso.date().optional(),
-  periodEnd: z.iso.date().optional(),
+  periodStart: businessDateSchema.optional(),
+  periodEnd: businessDateSchema.optional(),
 }).strict().refine((value) => !value.periodStart || !value.periodEnd || value.periodEnd > value.periodStart, {
   message: "The report period end must be later than its start.",
   path: ["periodEnd"],

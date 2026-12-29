@@ -1,6 +1,7 @@
 import type { Client } from "pg";
 import { z } from "zod";
 import { createTenantEnvelope, type TenantContext } from "./tenant";
+import { hasNoControlChars, isUuidText } from "./input-primitives";
 
 /**
  * MCP Events for this server: what an event is, where it is written, and how
@@ -314,8 +315,10 @@ function decodeEventCursor(cursor: string, orgId: string, types: string[]): Even
     const payload = JSON.parse(atob(base64.padEnd(Math.ceil(base64.length / 4) * 4, "="))) as Partial<EventCursorPayload>;
     if (
       typeof payload.orgId !== "string" || payload.orgId !== orgId ||
-      typeof payload.occurredAt !== "string" || !Number.isFinite(Date.parse(payload.occurredAt)) ||
-      typeof payload.eventId !== "string" || !/^[0-9a-f-]{36}$/i.test(payload.eventId) ||
+      typeof payload.occurredAt !== "string"
+        || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/.test(payload.occurredAt)
+        || !Number.isFinite(Date.parse(payload.occurredAt)) ||
+      typeof payload.eventId !== "string" || !isUuidText(payload.eventId) ||
       payload.types !== JSON.stringify(types)
     ) throw new Error("invalid cursor");
     return payload as EventCursorPayload;
@@ -341,6 +344,7 @@ export async function listRecentEvents(
   orgId: string,
   input: ListRecentEventsInput,
 ): Promise<{ events: RecentEvent[]; nextCursor: string | null }> {
+  listRecentEventsInputSchema.parse(input);
   // Omitted means "both types". The cursor stores the resolved list, so a page
   // one without filters and page two naming the same types stay compatible.
   const types = input.eventTypes ? [...input.eventTypes] : [...eventTypeNames];
@@ -394,6 +398,8 @@ export async function listRecentEvents(
 // Subscriptions (the company fanout index)
 // ---------------------------------------------------------------------------
 
+export const MAX_ACTIVE_SUBSCRIPTIONS_PER_USER = 50;
+
 export const subscribeToEventsInputSchema = z.object({
   eventType: z.enum(eventTypeNames)
     .describe("Which event this subscription wants"),
@@ -406,7 +412,13 @@ export const subscribeToEventsInputSchema = z.object({
 }).strict().refine(
   (value) => (value.deliveryMode === "webhook") === (value.webhookUrl !== undefined),
   { message: "webhookUrl is required for webhook mode and not allowed for poll or push.", path: ["webhookUrl"] },
-);
+).superRefine((value, ctx) => {
+  if (value.webhookUrl === undefined) return;
+  const rejection = validateWebhookUrl(value.webhookUrl);
+  if (rejection) {
+    ctx.addIssue({ code: "custom", path: ["webhookUrl"], message: rejection });
+  }
+});
 
 export type SubscribeToEventsInput = z.infer<typeof subscribeToEventsInputSchema>;
 
@@ -469,14 +481,47 @@ export async function upsertEventSubscription(
     cursor: string | null;
   },
 ): Promise<{ subscriptionId: string; created: boolean; webhookSecret: string | null }> {
-  const existing = await client.query<{ subscription_id: string }>(
-    `SELECT subscription_id::text
+  // Server-side validation as well as the tool schema, so non-tool callers
+  // cannot store a webhook URL that delivery would have to reject later.
+  if (input.webhookUrl !== null) {
+    if (input.webhookUrl.length > 500) throw new RangeError("The webhook URL must be 500 characters or fewer.");
+    const rejection = validateWebhookUrl(input.webhookUrl);
+    if (rejection) throw new RangeError(rejection);
+  }
+  if (input.cursor !== null && !isUuidText(input.cursor)) {
+    throw new RangeError("cursor must be an event UUID.");
+  }
+  if (input.webhookSecret !== null && input.webhookSecret.length > 200) {
+    throw new RangeError("webhookSecret is too long.");
+  }
+
+  const existing = await client.query<{ subscription_id: string; active: boolean }>(
+    `SELECT subscription_id::text, active
        FROM public.event_subscriptions
       WHERE org_id = $1 AND user_id = $2 AND event_type = $3 AND delivery_mode = $4
         AND endpoint_key = $5`,
     [input.orgId, input.userId, input.eventType, input.deliveryMode, input.webhookUrl ?? ""],
   );
   const found = existing.rows[0];
+
+  // Only count the cap when this call would add or reactivate an active row.
+  // Locking this user's active subscription rows serializes concurrent
+  // subscribes from the same user, so two parallel calls cannot both pass at 49.
+  if (!found || !found.active) {
+    const activeRows = await client.query<{ subscription_id: string }>(
+      `SELECT subscription_id::text
+         FROM public.event_subscriptions
+        WHERE org_id = $1 AND user_id = $2 AND active = true
+        FOR UPDATE`,
+      [input.orgId, input.userId],
+    );
+    if (activeRows.rows.length >= MAX_ACTIVE_SUBSCRIPTIONS_PER_USER) {
+      throw new RangeError(
+        `You already have ${MAX_ACTIVE_SUBSCRIPTIONS_PER_USER} active event subscriptions in this company (the maximum). Unsubscribe from an unused one before adding another.`,
+      );
+    }
+  }
+
   if (found) {
     await client.query(
       `UPDATE public.event_subscriptions
