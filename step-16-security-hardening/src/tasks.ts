@@ -214,9 +214,20 @@ export function registerTaskHandlers(server: McpServer, tenant: TenantContext, b
       const view = await getReportStatusForTenant(tenant, taskId, bindings);
       return taskResult(record, view?.workflowStatus ?? "unknown");
     }
-    await withTenantDatabase(tenant, bindings, (client) =>
+    const recorded = await withTenantDatabase(tenant, bindings, (client) =>
       recordReportConfirmationAnswer(client, tenant.orgId, taskId, { inputRequestId, choice, answeredBy: tenant.userId }),
     );
+    if (!recorded) {
+      const view = await getReportStatusForTenant(tenant, taskId, bindings);
+      const updated = await getRecord(tenant, taskId, bindings);
+      return taskResult(updated ?? record, view?.workflowStatus ?? "unknown");
+    }
+    // Re-check membership right before the consequential event send: the user
+    // may have been removed since the request began.
+    const currentRole = await lookupMemberRole(bindings.AUTH_DB, tenant.userId, tenant.orgId);
+    if (currentRole === null) {
+      throw Object.assign(new Error(`Task ${taskId} was not found for this company.`), { code: -32602 });
+    }
     const instance = await bindings.SALES_REPORT_WORKFLOW.get(taskId);
     await instance.sendEvent({
       type: "sales-report-confirmed",

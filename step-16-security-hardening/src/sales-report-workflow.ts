@@ -178,6 +178,16 @@ export async function runSalesReportWorkflow(
     const run = prepared.run;
 
     if (run.monthCount > 12) {
+      // Re-check the starter before asking for confirmation: they may have been
+      // removed between 'prepare report' and this step.
+      currentStep = "check starter before confirmation";
+      const beforeConfirmRole = await deps.lookupRole(bindings.AUTH_DB, run.starterId, run.route.orgId);
+      if (beforeConfirmRole === null) {
+        const reason = "The user who started this report is no longer a member of this company.";
+        await step.do("refuse report before confirmation", async () =>
+          inTenant(deps, bindings, run.route, (client) => refuseReport(client, run.route.orgId, reportId, reason)));
+        return { runId: reportId, status: "refused", reason };
+      }
       currentStep = "wait for report confirmation";
       const confirmationRequest = await step.do("request large report confirmation", async () => {
         const inputRequestId = `${reportId}:confirm`;
@@ -226,11 +236,16 @@ export async function runSalesReportWorkflow(
             await refuseReport(client, run.route.orgId, reportId, reason);
             return { outcome: "refused" as const, reason };
           }
-          await recordReportConfirmationAnswer(client, run.route.orgId, reportId, {
+          const recorded = await recordReportConfirmationAnswer(client, run.route.orgId, reportId, {
             choice: confirmation.choice,
             answeredBy: confirmation.confirmedBy,
             inputRequestId,
           });
+          if (!recorded) {
+            const reason = "The confirmation was no longer valid for this report.";
+            await refuseReport(client, run.route.orgId, reportId, reason);
+            return { outcome: "refused" as const, reason };
+          }
           if (confirmation.choice === "declined") {
             const reason = "The report was cancelled because the starter declined the large-report confirmation.";
             await markReportCancelled(client, run.route.orgId, reportId, reason);
@@ -240,6 +255,17 @@ export async function runSalesReportWorkflow(
         }));
       if (recorded.outcome === "cancelled") return { runId: reportId, status: "cancelled", reason: recorded.reason ?? "The report was cancelled." };
       if (recorded.outcome === "refused") return { runId: reportId, status: "refused", reason: recorded.reason ?? "The report was refused." };
+    }
+
+    // A long report can span many minutes; re-check the starter right before
+    // the consequential save/approval wait as well.
+    currentStep = "check starter before totals";
+    const beforeTotalsRole = await deps.lookupRole(bindings.AUTH_DB, run.starterId, run.route.orgId);
+    if (beforeTotalsRole === null) {
+      const reason = "The user who started this report was removed while it was running.";
+      await step.do("refuse report before totals", async () =>
+        inTenant(deps, bindings, run.route, (client) => refuseReport(client, run.route.orgId, reportId, reason)));
+      return { runId: reportId, status: "refused", reason };
     }
 
     let cursor: { orderDate: string; orderId: number } | undefined;

@@ -1132,6 +1132,17 @@ export async function approveReportForTenant(
     };
   }
 
+  // Re-check admin membership immediately before the consequential send: the
+  // user may have been removed or demoted since this call started.
+  const currentRole = await deps.lookupRole(bindings.AUTH_DB, tenant.userId, tenant.orgId);
+  if (currentRole !== "admin") {
+    return {
+      ok: false,
+      kind: "forbidden",
+      message: "Forbidden (403): only a company admin may approve a sales report.",
+    };
+  }
+
   try {
     const instance = await bindings.SALES_REPORT_WORKFLOW.get(runId);
     await instance.sendEvent({
