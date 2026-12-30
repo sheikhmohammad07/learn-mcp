@@ -205,3 +205,23 @@ Manual checks (before deploy): confirm Worker secrets are set via `cf workers se
 - Webhook DNS-to-private-IP SSRF is not fully enforceable without egress/DNS controls.
 - Some destructive tools lack explicit confirmation/elicitation.
 - Token-audience/issuer refusal behavior should be pinned by tests against the deployed auth middleware.
+
+## 8. Secret inventory and rotation (instruction 6)
+
+| Secret / credential | Where it lives | Used for | Rotation |
+|---|---|---|---|
+| `BETTER_AUTH_SECRET` | Worker secret (`.dev.vars` local, `cf workers secret put` deployed) | Better Auth session/signing | Generate a new random 32+ char value, set it with `cf workers secret put BETTER_AUTH_SECRET`, deploy. Existing sessions become invalid; users sign in again. Rotate on suspicion or staff change. |
+| `CONFIRMATION_SECRET` | Worker secret | HMAC seal for destructive-action `requestState`/`confirmationToken` | Generate a new random 32+ char value, set with `cf workers secret put CONFIRMATION_SECRET`, deploy. In-flight confirmations fail closed (user retries the action). For zero-downtime rotation, deploy code that accepts old+new keys, then remove old key after 10 minutes (max confirmation TTL). |
+| `BETTER_AUTH_URL` | Worker secret/var | Trusted auth issuer/origin | Update to the real HTTPS origin before production; redeploy. No cryptographic rotation, but wrong value breaks auth. |
+| `SSO_TRUSTED_IDP_ORIGINS` | Worker secret/var (comma-separated HTTPS origins) | Allowlist for admin-entered SSO issuer fetches | Edit the allowlist and redeploy. Remove an origin to stop trusting that IdP. |
+| Local Hyperdrive connection strings (`.dev.vars` `CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_*`) | local `.dev.vars` only (gitignored) | Local dev DB routing through Hyperdrive | Change the connector role password in Neon, then update the local `.dev.vars` value. Never commit. |
+| Owner/connector DB passwords (`.migration.vars`, Neon roles) | local `.migration.vars` only (gitignored); Neon role | Migrations (owner) and runtime (connector) | Create/alter Neon role password, update `.migration.vars` for migrations, update Hyperdrive config/secret for runtime, redeploy. Verify with a read-only health check. Old password stops working after role change. |
+| Hyperdrive config credentials (Cloudflare) | Cloudflare Hyperdrive config (not in code) | Worker-to-Neon connection | Update the Hyperdrive config with the new connector password (`wrangler hyperdrive update` / dashboard), then redeploy/restart worker. |
+| Per-subscription `webhookSecret` (`whsec_...`) | `event_subscriptions.webhook_secret` in Neon (tenant RLS) | Signing webhook deliveries | Re-create the subscription (unsubscribe + subscribe) to mint a new secret; the new secret is shown once. Old secret stops working immediately. Never log or audit the value. |
+| `WORKERS_AI_API_TOKEN` / `CLOUDFLARE_ACCOUNT_ID` | local `.migration.vars` / CI secrets only | Offline embedding scripts | Rotate in Cloudflare dashboard (API token), update local/CI secret stores. Do not put in Worker runtime vars. |
+
+Rules: no secret in source, logs, errors, tool results, or audit rows. `.dev.vars`/`.migration.vars` stay gitignored; examples use placeholders. Errors are redacted before logging (`src/redaction.ts`).
+
+## 9. Audit log (instruction 6)
+
+`public.tool_audit_events` (migration `027_tool_audit_events.sql`) records one row per MCP tool call: `org_id`, `user_id`, `request_id`, `tool_name`, `outcome` (`ok`/`error`/`input_required`/`rate_limited`), `created_at`. It stores no arguments, no result bodies, no secrets, and no full personal data. RLS forces `org_id = current_setting('app.tenant_id', true)` with `USING` and `WITH CHECK`; the connector role has only `SELECT, INSERT`.

@@ -1,3 +1,4 @@
+import { safeLogError, safeLogWarn } from "./redaction";
 import type { Client } from "pg";
 import { z } from "zod";
 import {
@@ -92,21 +93,21 @@ export async function processEventMessage(
 ): Promise<{ outcome: EventMessageOutcome; reason?: string }> {
   const parsed = eventPublishMessageSchema.safeParse(rawBody);
   if (!parsed.success) {
-    console.error("Discarding an event message that failed schema validation.");
+    safeLogError("Discarding an event message that failed schema validation.");
     return { outcome: "skipped" };
   }
   const message = parsed.data;
 
   const route = await deps.resolveRoute(bindings.AUTH_DB, message.tenant.orgId);
   if (!route) {
-    console.error("Discarding an event message with no valid tenant route.");
+    safeLogError("Discarding an event message with no valid tenant route.");
     return { outcome: "skipped" };
   }
 
   const plan = await deps.withDatabase(route, bindings, (client) =>
     loadPublishPlan(client, route.orgId, message.eventIds));
   if (plan.events.length === 0) {
-    console.warn("Event message matched no outbox rows; nothing to publish.", { orgId: route.orgId });
+    safeLogWarn(`Event message matched no outbox rows; nothing to publish. orgId=${route.orgId}`);
     return { outcome: "skipped" };
   }
 
@@ -118,10 +119,7 @@ export async function processEventMessage(
     if (role === null) {
       await deps.withDatabase(route, bindings, (client) =>
         deactivateEventSubscription(client, route.orgId, subscription.subscriptionId));
-      console.warn("Skipped delivery to a user who is no longer a member.", {
-        orgId: route.orgId,
-        subscriptionId: subscription.subscriptionId,
-      });
+      safeLogWarn(`Skipped delivery to a user who is no longer a member. orgId=${route.orgId} subscriptionId=${subscription.subscriptionId}`);
       continue;
     }
 
@@ -142,11 +140,7 @@ export async function processEventMessage(
         }
         await deactivateEventSubscription(client, route.orgId, subscription.subscriptionId);
       });
-      console.warn("Deactivated a webhook subscription with an unusable endpoint.", {
-        orgId: route.orgId,
-        subscriptionId: subscription.subscriptionId,
-        rejection,
-      });
+      safeLogWarn(`Deactivated a webhook subscription with an unusable endpoint. orgId=${route.orgId} subscriptionId=${subscription.subscriptionId} rejection=${rejection}`);
       continue;
     }
 
@@ -187,14 +181,14 @@ export async function processEventDeadLetterMessage(
 ): Promise<{ outcome: EventMessageOutcome; reason?: string }> {
   const parsed = eventPublishMessageSchema.safeParse(rawBody);
   if (!parsed.success) {
-    console.error("Discarding a dead-letter event message that failed schema validation.");
+    safeLogError("Discarding a dead-letter event message that failed schema validation.");
     return { outcome: "skipped" };
   }
   const message = parsed.data;
 
   const route = await deps.resolveRoute(bindings.AUTH_DB, message.tenant.orgId);
   if (!route) {
-    console.error("Discarding a dead-letter event message with no valid tenant route.");
+    safeLogError("Discarding a dead-letter event message with no valid tenant route.");
     return { outcome: "skipped" };
   }
 
@@ -218,7 +212,7 @@ export async function handleEventQueueBatch(
         await processEventDeadLetterMessage(message.body, bindings, deps);
         message.ack();
       } catch (error) {
-        console.error("Dead-letter event processing failed; retrying the message.", error);
+        safeLogError("Dead-letter event processing failed; retrying the message.", error);
         message.retry();
       }
     }
@@ -236,7 +230,7 @@ export async function handleEventQueueBatch(
       await processEventMessage(message.body, bindings, deps);
       message.ack();
     } catch (error) {
-      console.error("Event publishing failed; retrying the message.", error);
+      safeLogError("Event publishing failed; retrying the message.", error);
       message.retry();
     }
   }

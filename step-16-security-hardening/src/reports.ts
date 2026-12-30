@@ -1,3 +1,4 @@
+import { safeLogError } from "./redaction";
 import type { Client } from "pg";
 import { z } from "zod";
 import { businessDateSchema } from "./input-primitives";
@@ -1061,7 +1062,7 @@ export async function startReportForTenant(
       },
     });
   } catch (error) {
-    console.error("Sales report workflow could not be started.", error);
+    safeLogError("Sales report workflow could not be started.", error);
     await deps.withDatabase(tenant, bindings, (client) =>
       markReportFailed(
         client,
@@ -1138,7 +1139,7 @@ export async function approveReportForTenant(
       payload: { approverId: tenant.userId } satisfies ApprovalEventPayload,
     });
   } catch (error) {
-    console.error("Sales report approval event could not be sent.", error);
+    safeLogError("Sales report approval event could not be sent.", error);
     return {
       ok: false,
       kind: "send_failed",
@@ -1323,7 +1324,7 @@ export async function startGeneratedReportForTenant(
       },
     });
   } catch (error) {
-    console.error("Sales report workflow could not be started.", error);
+    safeLogError("Sales report workflow could not be started.", error);
     await deps.withDatabase(tenant, bindings, (client) =>
       markReportFailed(
         client,
@@ -1369,7 +1370,7 @@ export async function cancelReportForTenant(
     const maybeTerminate = (instance as unknown as { terminate?: () => Promise<void> }).terminate;
     if (typeof maybeTerminate === "function") await maybeTerminate.call(instance);
   } catch (error) {
-    console.error("Sales report workflow could not be terminated.", error);
+    safeLogError("Sales report workflow could not be terminated.", error);
   }
 
   await deps.withDatabase(tenant, bindings, async (client) => {

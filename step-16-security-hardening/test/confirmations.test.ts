@@ -48,7 +48,7 @@ async function rpc(
   params: Record<string, unknown> = {},
   options: { clientCapabilities?: Record<string, unknown>; topLevelParams?: Record<string, unknown> } = {},
 ) {
-  const handler = makeMcpHandler(tenantContext, playbookLoader);
+  const handler = makeMcpHandler(tenantContext, playbookLoader, async () => {});
   const response = await handler.fetch(new Request("http://localhost/mcp", {
     method: "POST",
     headers: {

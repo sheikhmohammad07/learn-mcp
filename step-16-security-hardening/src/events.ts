@@ -1,3 +1,4 @@
+import { safeLogError } from "./redaction";
 import type { Client } from "pg";
 import { z } from "zod";
 import { createTenantEnvelope, type TenantContext } from "./tenant";
@@ -958,6 +959,6 @@ export async function enqueueBusinessEvents(
       body: { tenant: createTenantEnvelope(tenant, crypto.randomUUID()), eventIds },
     }]);
   } catch (error) {
-    console.error("Business events could not be queued; they stay unpublished in the outbox.", error);
+    safeLogError("Business events could not be queued; they stay unpublished in the outbox.", error);
   }
 }

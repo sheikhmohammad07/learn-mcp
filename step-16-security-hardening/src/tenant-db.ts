@@ -55,7 +55,12 @@ export async function forTenant<T>(
     if (!ctx.connectionString) throw new Error("Tenant database connection is not configured.");
     const { Client: PgClient } = await import("pg");
     client = new PgClient({ connectionString: ctx.connectionString });
-    client.on("error", () => console.error("Tenant database connection reported an error."));
+    client.on("error", (error) => {
+      // Log only a redacted message; the raw error can contain connection details.
+      const detail = error instanceof Error ? error.message : String(error);
+      const redacted = detail.replace(/((?:postgres(?:ql)?):\/\/)[^/\s:@]+:[^/\s@]+@/gi, "$1[redacted]@");
+      console.error(`Tenant database connection reported an error: ${redacted}`);
+    });
   }
 
   try {

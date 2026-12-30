@@ -29,7 +29,7 @@ type ToolResult = {
 
 /** Call one MCP method on a freshly built handler, as the Worker does per request. */
 async function rpc(tenantContext: TenantContext, method: string, params: Record<string, unknown> = {}) {
-  const handler = makeMcpHandler(tenantContext, playbookLoader);
+  const handler = makeMcpHandler(tenantContext, playbookLoader, async () => {});
   const response = await handler.fetch(new Request("http://localhost/mcp", {
     method: "POST",
     headers: {

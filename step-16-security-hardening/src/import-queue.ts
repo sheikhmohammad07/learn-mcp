@@ -1,3 +1,4 @@
+import { safeLogError, safeLogWarn } from "./redaction";
 import type { Client } from "pg";
 import {
   IMPORT_ALLOWED_ROLES,
@@ -70,14 +71,14 @@ export async function processImportMessage(
 ): Promise<{ outcome: ImportMessageOutcome; reason?: string }> {
   const parsed = importBatchMessageSchema.safeParse(rawBody);
   if (!parsed.success) {
-    console.error("Discarding an order-import message that failed schema validation.");
+    safeLogError("Discarding an order-import message that failed schema validation.");
     return { outcome: "skipped" };
   }
   const message = parsed.data;
 
   const route = await deps.resolveRoute(bindings.AUTH_DB, message.tenant.orgId);
   if (!route) {
-    console.error("Discarding an order-import message with no valid tenant route.");
+    safeLogError("Discarding an order-import message with no valid tenant route.");
     return { outcome: "skipped" };
   }
 
@@ -94,11 +95,7 @@ export async function processImportMessage(
   const result = await deps.withDatabase(route, bindings, (client) =>
     applyImportBatch(client, route.orgId, message));
   if (result.outcome !== "processed") {
-    console.warn("Order-import batch was not applied.", {
-      outcome: result.outcome,
-      importId: message.importId,
-      batchNumber: message.batchNumber,
-    });
+    safeLogWarn(`Order-import batch was not applied. outcome=${result.outcome} importId=${message.importId} batchNumber=${message.batchNumber}`);
     return { outcome: "skipped" };
   }
   // The orders and their outbox rows are committed, so publishing may start.
@@ -116,14 +113,14 @@ export async function processDeadLetterMessage(
 ): Promise<{ outcome: ImportMessageOutcome; reason?: string }> {
   const parsed = importBatchMessageSchema.safeParse(rawBody);
   if (!parsed.success) {
-    console.error("Discarding a dead-letter message that failed schema validation.");
+    safeLogError("Discarding a dead-letter message that failed schema validation.");
     return { outcome: "skipped" };
   }
   const message = parsed.data;
 
   const route = await deps.resolveRoute(bindings.AUTH_DB, message.tenant.orgId);
   if (!route) {
-    console.error("Discarding a dead-letter message with no valid tenant route.");
+    safeLogError("Discarding a dead-letter message with no valid tenant route.");
     return { outcome: "skipped" };
   }
 
@@ -138,11 +135,7 @@ export async function processDeadLetterMessage(
   const result = await deps.withDatabase(route, bindings, (client) =>
     failDeadLetterBatch(client, route.orgId, message));
   if (result.outcome !== "processed") {
-    console.warn("Dead-letter order-import batch was not applied.", {
-      outcome: result.outcome,
-      importId: message.importId,
-      batchNumber: message.batchNumber,
-    });
+    safeLogWarn(`Dead-letter order-import batch was not applied. outcome=${result.outcome} importId=${message.importId} batchNumber=${message.batchNumber}`);
     return { outcome: "skipped" };
   }
   return { outcome: "processed" };
@@ -163,7 +156,7 @@ export async function handleImportQueueBatch(
         await processDeadLetterMessage(message.body, bindings, deps);
         message.ack();
       } catch (error) {
-        console.error("Dead-letter order-import processing failed; retrying the message.", error);
+        safeLogError("Dead-letter order-import processing failed; retrying the message.", error);
         message.retry();
       }
     }
@@ -181,7 +174,7 @@ export async function handleImportQueueBatch(
       await processImportMessage(message.body, bindings, deps);
       message.ack();
     } catch (error) {
-      console.error("Order-import batch failed; retrying the message.", error);
+      safeLogError("Order-import batch failed; retrying the message.", error);
       message.retry();
     }
   }

@@ -8,6 +8,9 @@ import { tenantObjectName, type TenantContext } from "./tenant";
 /** How many write-tool calls one user may make in a rolling minute. */
 export const WRITE_LIMIT_PER_MINUTE = 20;
 export const WRITE_WINDOW_MS = 60_000;
+/** General per-user MCP tool-call budget (reads + writes + task calls). */
+export const TOOL_CALL_LIMIT_PER_MINUTE = 120;
+export const TOOL_CALL_WINDOW_MS = 60_000;
 /** A draft left untouched for a day is cleared by the object's alarm. */
 export const DRAFT_TTL_MS = 24 * 60 * 60 * 1000;
 /** A submit claim older than this is treated as abandoned, for example after a crash. */
@@ -15,6 +18,7 @@ export const SUBMIT_CLAIM_MS = 2 * 60 * 1000;
 
 const draftStorageKey = "draft";
 const writeTimestampsStorageKey = "writeTimestamps";
+const toolCallTimestampsStorageKey = "toolCallTimestamps";
 const eventSubscriptionsStorageKey = "eventSubscriptions";
 const eventCursorsStorageKey = "eventCursors";
 
@@ -69,6 +73,10 @@ type StoredDraft = {
 };
 
 export type ConsumeWriteResult =
+  | { allowed: true }
+  | { allowed: false; retryAfterSeconds: number };
+
+export type ConsumeToolCallResult =
   | { allowed: true }
   | { allowed: false; retryAfterSeconds: number };
 
@@ -130,6 +138,30 @@ export class UserState extends DurableObject<Env> {
     }
     recent.push(now);
     await this.ctx.storage.put(writeTimestampsStorageKey, recent);
+    return { allowed: true };
+  }
+
+  /**
+   * Record one MCP tool/task call for this user. This is the general per-user
+   * limit: it covers read tools and task handlers that do not consume the
+   * stricter write budget.
+   */
+  async consumeToolCall(now: number = Date.now()): Promise<ConsumeToolCallResult> {
+    const cutoff = now - TOOL_CALL_WINDOW_MS;
+    const stored = (await this.ctx.storage.get<number[]>(toolCallTimestampsStorageKey)) ?? [];
+    const recent = stored.filter((timestamp) => timestamp > cutoff && timestamp <= now);
+    if (recent.length >= TOOL_CALL_LIMIT_PER_MINUTE) {
+      if (recent.length !== stored.length) {
+        await this.ctx.storage.put(toolCallTimestampsStorageKey, recent);
+      }
+      const oldest = Math.min(...recent);
+      return {
+        allowed: false,
+        retryAfterSeconds: Math.max(1, Math.ceil((oldest + TOOL_CALL_WINDOW_MS - now) / 1000)),
+      };
+    }
+    recent.push(now);
+    await this.ctx.storage.put(toolCallTimestampsStorageKey, recent);
     return { allowed: true };
   }
 
@@ -382,4 +414,23 @@ export async function submitDraft<T>(
     await stub.cancelSubmit(begun.claimId).catch(() => undefined);
     throw error;
   }
+}
+
+export type ToolLimitResult =
+  | { allowed: true }
+  | { allowed: false; message: string; retryAfterSeconds: number };
+
+/** Check and count one MCP tool/task call for this user. */
+export async function checkToolRateLimit(
+  tenant: Pick<TenantContext, "orgId" | "userId">,
+  bindings: Pick<Env, "USER_STATE"> = env,
+): Promise<ToolLimitResult> {
+  const result = await userStateStub(tenant, bindings).consumeToolCall();
+  if (result.allowed) return { allowed: true };
+  const seconds = result.retryAfterSeconds;
+  return {
+    allowed: false,
+    retryAfterSeconds: seconds,
+    message: `Rate limit reached: at most ${TOOL_CALL_LIMIT_PER_MINUTE} tool calls per user per minute. Try again in ${seconds} second${seconds === 1 ? "" : "s"}.`,
+  };
 }

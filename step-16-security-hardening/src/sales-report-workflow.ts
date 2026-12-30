@@ -1,3 +1,4 @@
+import { safeLogError } from "./redaction";
 import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from "cloudflare:workers";
 import { NonRetryableError } from "cloudflare:workflows";
 import type { Client } from "pg";
@@ -97,7 +98,7 @@ async function markFailedBestEffort(
     await inTenant(deps, bindings, route, (client) =>
       markReportFailed(client, route.orgId, reportId, failedStep, reason));
   } catch (error) {
-    console.error("Sales report failure could not be recorded.", error);
+    safeLogError("Sales report failure could not be recorded.", error);
   }
 }
 

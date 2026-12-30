@@ -1,3 +1,5 @@
+import { safeLogError } from "./redaction";
+import { newRequestId, outcomeFromToolResult, recordToolAudit } from "./audit";
 import { env } from "cloudflare:workers";
 import { createMcpHandler, type StatelessMcpHandler } from "agents/mcp/server";
 import { McpServer, requireScopes } from "@modelcontextprotocol/server";
@@ -17,6 +19,8 @@ import { listCompanyMembers } from "./tenant-security";
 import { createTenantEnvelope, resolveTenantContext, tenantKey, type TenantContext } from "./tenant";
 import { toolInputSchemas } from "./tool-input-schemas";
 import { withTenantDatabase } from "./tenant-db";
+
+type AuditBindings = { HYPERDRIVE: { connectionString: string } };
 import {
   IMPORT_ALLOWED_ROLES,
   IMPORT_BATCH_SIZE,
@@ -49,6 +53,7 @@ import { findProducts, replacePolicyDocument, searchPolicyPassages, splitPolicyR
 import { companyPlaybookSchema, defaultCompanyPlaybook, type CompanyPlaybook, type CompanyPlaybookContext } from "./company-playbook";
 import { createSkillsExtension, type CompanyPlaybookLoader } from "./skills";
 import {
+  checkToolRateLimit,
   checkWriteRateLimit,
   draftViewSchema,
   submitDraft,
@@ -171,7 +176,7 @@ async function databaseErrorResult(error: unknown) {
     return errorResult("The customer or a product was not found for this company.");
   }
   if (error instanceof RangeError) return errorResult(error.message);
-  console.error("Sales database request failed.");
+  safeLogError("Sales database request failed.");
   return errorResult("The sales database could not complete this request. Check the database connection and try again.");
 }
 
@@ -181,14 +186,14 @@ function tenantOperationErrorResult(error: unknown) {
     const issues = error.issues.map((issue) => `${issue.path.join(".") || "input"}: ${issue.message}`).join(" ");
     return errorResult(`Invalid company settings or playbook. ${issues}`);
   }
-  console.error("Company administration request failed.");
+  safeLogError("Company administration request failed.");
   return errorResult("The company operation could not be completed. Check the server configuration and try again.");
 }
 
 function retrievalErrorResult(error: unknown) {
   if (error instanceof RangeError || error instanceof EmbeddingError) return errorResult(error.message);
   if (error instanceof TenantToolError) return errorResult(error.message);
-  console.error("Search by meaning failed.");
+  safeLogError("Search by meaning failed.");
   return errorResult("The search could not be completed. Check the AI binding and database connection, then try again.");
 }
 
@@ -198,9 +203,26 @@ async function enforceWriteRateLimit(tenant: TenantContext) {
     const limit = await checkWriteRateLimit(tenant);
     return limit.allowed ? null : errorResult(limit.message);
   } catch (error) {
-    console.error("Write rate limit check failed.", error);
+    safeLogError("Write rate limit check failed.", error);
     return errorResult("The write rate limiter could not be reached. Try again shortly.");
   }
+}
+
+/** Count one MCP tool/task call for this user; return an error result if they are over the limit. */
+async function enforceToolRateLimit(tenant: TenantContext) {
+  try {
+    const limit = await checkToolRateLimit(tenant);
+    return limit.allowed ? null : errorResult(limit.message);
+  } catch (error) {
+    safeLogError("Tool rate limit check failed.", error);
+    return errorResult("The rate limiter could not be reached. Try again shortly.");
+  }
+}
+
+type AuditSink = (event: { requestId: string; toolName: string; outcome: "ok" | "error" | "input_required" | "rate_limited" }) => Promise<void>;
+
+function makeAuditSink(tenant: TenantContext, bindings: AuditBindings): AuditSink {
+  return (event) => recordToolAudit(tenant, bindings, event);
 }
 
 /** Explain an events tool failure in words the model can pass on. */
@@ -212,7 +234,7 @@ function eventErrorResult(error: unknown) {
   // A cursor from another company or another filter is refused here, with the
   // message the cursor decoder wrote for the user.
   if (error instanceof RangeError) return errorResult(error.message);
-  console.error("Event request failed.", error);
+  safeLogError("Event request failed.", error);
   return errorResult("The event request could not be completed. Check the database connection and try again.");
 }
 
@@ -221,7 +243,7 @@ function draftErrorResult(error: unknown) {
     const issues = error.issues.map((issue) => `${issue.path.join(".") || "input"}: ${issue.message}`).join(" ");
     return errorResult(`Invalid draft order. ${issues}`);
   }
-  console.error("Draft order request failed.");
+  safeLogError("Draft order request failed.");
   return errorResult("The draft order could not be reached. Try again shortly.");
 }
 
@@ -416,11 +438,36 @@ async function questionVector(question: string): Promise<{ model: string; vector
   return { model: embedder.model, vector };
 }
 
-function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoader = loadCompanyPlaybook): McpServer {
+function createServer(
+  tenant: TenantContext,
+  playbookLoader: CompanyPlaybookLoader = loadCompanyPlaybook,
+  auditSink: AuditSink = makeAuditSink(tenant, env as unknown as AuditBindings),
+): McpServer {
   const server = new McpServer(
     { name: "stockroom-step-16", version: "1.0.0" },
     { capabilities: {} },
   );
+
+  // Central guard for instruction 6: per-user tool-call rate limit + audit log.
+  // The audit record stores only identity, tool name, time and outcome.
+  const originalRegisterTool = (server as unknown as { registerTool: (...args: any[]) => any }).registerTool.bind(server);
+  (server as unknown as { registerTool: (...args: any[]) => any }).registerTool = (name: string, config: unknown, cb: any) =>
+    originalRegisterTool(name, config, async (...args: any[]) => {
+      const limited = await enforceToolRateLimit(tenant);
+      const requestId = newRequestId();
+      if (limited) {
+        await auditSink({ requestId, toolName: name, outcome: "rate_limited" });
+        return limited;
+      }
+      try {
+        const result = await cb(...args);
+        await auditSink({ requestId, toolName: name, outcome: outcomeFromToolResult(result) });
+        return result;
+      } catch (error) {
+        await auditSink({ requestId, toolName: name, outcome: "error" });
+        throw error;
+      }
+    });
   createSkillsExtension(tenant, playbookLoader).attach(server);
   registerTaskHandlers(server, tenant, env as unknown as import("./reports").ReportBindings);
 
@@ -957,7 +1004,7 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
         try {
           await env.ORDER_IMPORTS_QUEUE.sendBatch(messages.map((body) => ({ body })));
         } catch (error) {
-          console.error("Order import could not be queued.", error);
+          safeLogError("Order import could not be queued.", error);
           await withTenantDatabase(tenant, env, (client) =>
             refuseImportRecord(
               client,
@@ -982,7 +1029,7 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
           },
         };
       } catch (error) {
-        console.error("Bulk order import request failed.", error);
+        safeLogError("Bulk order import request failed.", error);
         return errorResult("The import could not be started. Check the database connection and try again.");
       }
     },
@@ -1021,7 +1068,7 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
           structuredContent: status,
         };
       } catch (error) {
-        console.error("Import status request failed.", error);
+        safeLogError("Import status request failed.", error);
         return errorResult("The import status could not be read. Check the database connection and try again.");
       }
     },
@@ -1051,7 +1098,7 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
           structuredContent: result,
         };
       } catch (error) {
-        console.error("Sales report could not be started.", error);
+        safeLogError("Sales report could not be started.", error);
         return errorResult("The sales report could not be started. Check the database connection and try again.");
       }
     },
@@ -1082,7 +1129,7 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
           structuredContent: result,
         };
       } catch (error) {
-        console.error("Sales report task could not be started.", error);
+        safeLogError("Sales report task could not be started.", error);
         return errorResult("The sales report could not be started. Check the database connection and try again.");
       }
     },
@@ -1110,7 +1157,7 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
           structuredContent: status,
         };
       } catch (error) {
-        console.error("Sales report status could not be read.", error);
+        safeLogError("Sales report status could not be read.", error);
         return errorResult("The sales report status could not be read. Check the database connection and try again.");
       }
     },
@@ -1137,7 +1184,7 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
           structuredContent: { runId: result.runId, approvalSent: true as const, message: result.message },
         };
       } catch (error) {
-        console.error("Sales report approval could not be sent.", error);
+        safeLogError("Sales report approval could not be sent.", error);
         return errorResult("The approval could not be sent. Check the workflow status and try again.");
       }
     },
@@ -1598,9 +1645,13 @@ function createServer(tenant: TenantContext, playbookLoader: CompanyPlaybookLoad
   return server;
 }
 
-export function makeMcpHandler(tenant: TenantContext, playbookLoader: CompanyPlaybookLoader = loadCompanyPlaybook): StatelessMcpHandler {
+export function makeMcpHandler(
+  tenant: TenantContext,
+  playbookLoader: CompanyPlaybookLoader = loadCompanyPlaybook,
+  auditSink?: AuditSink,
+): StatelessMcpHandler {
   let requestHandler: StatelessMcpHandler;
-  requestHandler = createMcpHandler(() => createServer(tenant, playbookLoader), {
+  requestHandler = createMcpHandler(() => createServer(tenant, playbookLoader, auditSink), {
     route: "/mcp",
     legacy: "reject",
     corsOptions: { exposeHeaders: "mcp-session-id, WWW-Authenticate" },
